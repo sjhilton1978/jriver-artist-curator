@@ -1,11 +1,11 @@
 # JRiver Artist Image Curator
 
-A locally hosted Docker service that builds and maintains a high-resolution, AI-curated artist slideshow library for **JRiver Media Center** (including native **JRiver Media Center 36 Theater View Rich Data** support across Library Server clients) without relying on Last.fm.
+A locally hosted Docker service that builds and maintains a high-resolution, AI-curated artist slideshow library for **JRiver Media Center** (including native **JRiver Media Center 36 Theater View Rich Data** support across Library Server clients).
 
 ## Features
 
 - **Automatic Artist Discovery:** Queries your JRiver Server directly via MCWS (`MCWS/v1/Library/Values` on `Album Artist` for audio files) and/or scans a local music directory.
-- **Multi-Source Image Aggregation (Zero Last.fm):**
+- **Multi-Source Image Aggregation:**
   - **Identity-anchored (MusicBrainz MBID):** Fanart.tv, TheAudioDB, Wikimedia Commons & Wikipedia, Discogs, Bandcamp (via MusicBrainz URL relations), Genius, and Deezer.
   - **Sparse-artist keyword fallbacks:** Openverse (Creative Commons / Flickr concert photography) and an optional self-hosted **SearXNG** instance — automatically triggered only when structured music databases return fewer than `KEYWORD_FALLBACK_THRESHOLD` candidates.
 - **Technical Filtering & Two-Tier Fallback:**
