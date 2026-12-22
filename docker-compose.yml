@@ -1,0 +1,29 @@
+services:
+  jriver-artist-curator:
+    build: .
+    container_name: jriver-artist-curator
+    restart: unless-stopped
+    # Match your media directory owner UID:GID so files have clean permissions
+    user: "${PUID:-1000}:${PGID:-1000}"
+    env_file:
+      - .env
+    ports:
+      # Built-in Web Review UI (browse artists, jump to Now Playing, reject & permanently block bad images)
+      - "${WEB_UI_PORT:-8787}:${WEB_UI_PORT:-8787}"
+    # Enables reaching Ollama on the Docker host via http://host.docker.internal:11434 on Linux
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      # Destination directory for per-artist image folders and artist_images.zip files
+      - ${HOST_OUTPUT_DIR:-./data/artist-images}:/output
+      # Persistent SQLite state DB (recommend local disk rather than SMB/CIFS)
+      - ${HOST_STATE_DIR:-./data/state}:/state
+      # Optional: read-only music library mount (only needed if ARTIST_SOURCE=folder or both)
+      # - /path/to/music:/music:ro
+    # If your JRiver container runs on a shared Docker network, uncomment and attach it:
+    # networks:
+    #   - media_net
+
+# networks:
+#   media_net:
+#     external: true

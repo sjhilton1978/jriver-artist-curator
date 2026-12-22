@@ -1,0 +1,420 @@
+"""Unit tests for JRiver Artist Image Curator (offline / mocked)."""
+
+from __future__ import annotations
+
+import io
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+from PIL import Image, ImageDraw
+
+from curator.ai_curator import CurationVerdict, parse_verdict_json
+from curator.config import Config
+from curator.db import StateDB
+from curator.image_ops import (
+    build_artist_rich_data_zip,
+    inspect_image,
+    is_duplicate_phash,
+    sanitize_folder_name,
+)
+from curator.jriver import (
+    JRiverClient,
+    discover_artists,
+    parse_mcws_mpl_items,
+    parse_mcws_values_xml,
+)
+from curator.pipeline import CurationPipeline
+from curator.sources import (
+    ArtistIdentity,
+    BandcampClient,
+    ImageCandidate,
+    SearXNGClient,
+)
+from curator.web_ui import reject_artist_image
+
+
+def _make_jpeg_bytes(width: int, height: int, pattern: int = 0) -> bytes:
+    img = Image.new("RGB", (width, height), color=(20 + pattern * 30, 40, 80))
+    draw = ImageDraw.Draw(img)
+    # Draw distinct geometric features so different patterns have distinct perceptual hashes
+    if pattern == 0:
+        draw.rectangle([0, 0, width // 2, height], fill=(220, 180, 60))
+        draw.ellipse([width // 3, height // 4, width * 2 // 3, height * 3 // 4], fill=(40, 120, 200))
+    elif pattern == 1:
+        draw.polygon([(0, height), (width // 2, 0), (width, height)], fill=(240, 80, 90))
+        draw.rectangle([width // 4, height // 2, width * 3 // 4, height], fill=(30, 30, 30))
+    else:
+        for i in range(0, width, max(1, width // 10)):
+            if (i // max(1, width // 10)) % 2 == 0:
+                draw.rectangle([i, 0, i + width // 12, height], fill=(230, 230, 230))
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=90)
+    return buf.getvalue()
+
+
+def test_parse_mcws_values_xml_and_discover_folder(tmp_path: Path) -> None:
+    xml = """<?xml version="1.0" encoding="UTF-8"?>
+    <Response Status="OK">
+        <Item>Pink Floyd</Item>
+        <Item>Miles Davis; John Coltrane</Item>
+        <Item>Various Artists</Item>
+    </Response>"""
+    values = parse_mcws_values_xml(xml)
+    assert values == ["Pink Floyd", "Miles Davis; John Coltrane", "Various Artists"]
+
+    music_dir = tmp_path / "music"
+    (music_dir / "Radiohead").mkdir(parents=True)
+    (music_dir / "Various Artists").mkdir(parents=True)
+    (music_dir / ".hidden").mkdir(parents=True)
+
+    cfg = Config(artist_source="folder", music_dir=music_dir)
+    artists = discover_artists(cfg)
+    assert artists == ["Radiohead"]
+
+
+def test_sanitize_folder_name() -> None:
+    assert sanitize_folder_name("AC/DC") == "AC_DC"
+    assert sanitize_folder_name("Sun Ra: Arkestra?") == "Sun Ra_ Arkestra_"
+    assert sanitize_folder_name("  The Cure... ") == "The Cure"
+
+
+def test_inspect_image_and_phash_dedup() -> None:
+    cfg = Config(min_width=1280, min_height=720, min_aspect_ratio=1.25, max_aspect_ratio=2.4)
+
+    ok_bytes = _make_jpeg_bytes(1920, 1080, pattern=0)
+    inspected, reason = inspect_image(ok_bytes, cfg)
+    assert inspected is not None
+    assert reason == ""
+    assert (inspected.width, inspected.height) == (1920, 1080)
+
+    # Low-res reject
+    low_res, reason = inspect_image(_make_jpeg_bytes(800, 450, pattern=0), cfg)
+    assert low_res is None
+    assert "below min resolution" in reason
+
+    # Portrait reject
+    portrait, reason = inspect_image(_make_jpeg_bytes(1080, 1920, pattern=0), cfg)
+    assert portrait is None
+    assert "narrow/portrait" in reason
+
+    # Corrupt bytes reject
+    corrupt, reason = inspect_image(b"not-a-jpeg", cfg)
+    assert corrupt is None
+    assert "unreadable" in reason
+
+    # Perceptual hash deduplication
+    same_reencoded, _ = inspect_image(_make_jpeg_bytes(1280, 720, pattern=0), cfg)
+    different_img, _ = inspect_image(_make_jpeg_bytes(1920, 1080, pattern=1), cfg)
+    assert same_reencoded is not None and different_img is not None
+    assert is_duplicate_phash(same_reencoded.phash, [inspected.phash], max_distance=8)
+    assert not is_duplicate_phash(different_img.phash, [inspected.phash], max_distance=8)
+
+
+def test_parse_verdict_json() -> None:
+    fenced = """```json
+    {
+      "is_relevant": true,
+      "has_watermark": false,
+      "has_heavy_text": false,
+      "quality_score": 8,
+      "reason": "Clean live photo."
+    }
+    ```"""
+    v = parse_verdict_json(fenced)
+    assert v.is_accepted(min_score=6)
+    assert v.quality_score == 8
+
+    watermarked = parse_verdict_json(
+        '{"is_relevant": true, "has_watermark": true, "has_heavy_text": false, "quality_score": 9, "reason": "Getty watermark"}'
+    )
+    assert not watermarked.is_accepted(min_score=6)
+
+
+def test_pipeline_end_to_end_mocked(tmp_path: Path) -> None:
+    output_dir = tmp_path / "output"
+    state_db = tmp_path / "state" / "curator.db"
+
+    cfg = Config(
+        output_dir=output_dir,
+        state_db=state_db,
+        target_images_per_artist=2,
+        enable_ai_curation=True,
+        embed_metadata_tags=False,
+    )
+
+    img_good_a = _make_jpeg_bytes(1920, 1080, pattern=0)
+    img_dup_a = _make_jpeg_bytes(1280, 720, pattern=0)
+    img_good_b = _make_jpeg_bytes(1920, 1080, pattern=1)
+    img_bad_ai = _make_jpeg_bytes(1920, 1080, pattern=2)
+
+    url_map = {
+        "https://example.test/a.jpg": img_good_a,
+        "https://example.test/a_dup.jpg": img_dup_a,
+        "https://example.test/b.jpg": img_good_b,
+        "https://example.test/wm.jpg": img_bad_ai,
+    }
+    candidates = [
+        ImageCandidate(url="https://example.test/a.jpg", source="fanart.tv", priority=100),
+        ImageCandidate(url="https://example.test/a_dup.jpg", source="theaudiodb", priority=90),
+        ImageCandidate(url="https://example.test/wm.jpg", source="wikimedia", priority=60),
+        ImageCandidate(url="https://example.test/b.jpg", source="theaudiodb", priority=88),
+    ]
+
+    pipeline = CurationPipeline(cfg)
+    try:
+        pipeline.aggregator.fetch_for_artist = MagicMock(
+            return_value=(ArtistIdentity(name="Pink Floyd", mbid="mbid-pf"), candidates)
+        )
+
+        verdicts = iter(
+            [
+                CurationVerdict(True, False, False, 9, "Great live shot"),
+                CurationVerdict(True, True, False, 8, "Contains watermark"),
+                CurationVerdict(True, False, False, 7, "Clean portrait"),
+            ]
+        )
+        assert pipeline.ai is not None
+        pipeline.ai.evaluate = MagicMock(side_effect=lambda *_a, **_k: next(verdicts))
+
+        with patch(
+            "curator.pipeline.download_image_bytes",
+            side_effect=lambda url, _sess, _cfg: url_map[url],
+        ):
+            # Dry-run should not write files
+            dry_stats = pipeline.run(artists=["Pink Floyd"], dry_run=True)
+            assert dry_stats.artists_processed == 1
+            assert not (output_dir / "Pink Floyd").exists()
+
+            # Reset iterator for real run
+            verdicts = iter(
+                [
+                    CurationVerdict(True, False, False, 9, "Great live shot"),
+                    CurationVerdict(True, True, False, 8, "Contains watermark"),
+                    CurationVerdict(True, False, False, 7, "Clean portrait"),
+                ]
+            )
+            stats = pipeline.run(artists=["Pink Floyd"], dry_run=False)
+
+        assert stats.images_saved == 2
+        assert stats.candidates_rejected_dup == 1
+        assert stats.candidates_rejected_ai == 1
+
+        saved_files = sorted((output_dir / "Pink Floyd").glob("*.jpg"))
+        assert len(saved_files) == 2
+
+        # Second run should skip because target_images_per_artist is satisfied
+        stats2 = pipeline.run(artists=["Pink Floyd"], dry_run=False)
+        assert stats2.artists_skipped == 1
+        assert stats2.artists_processed == 0
+
+        summary = StateDB(state_db).get_summary()
+        assert summary["artists_with_images"] == 1
+        assert summary["candidates_saved"] == 2
+    finally:
+        pipeline.close()
+
+
+def test_rich_data_zip_and_mcws_sync(tmp_path: Path) -> None:
+    artist_dir = tmp_path / "Alex Lahey"
+    artist_dir.mkdir()
+    (artist_dir / "01_wikimedia.jpg").write_bytes(_make_jpeg_bytes(1920, 1080, pattern=0))
+    (artist_dir / "02_wikimedia.jpg").write_bytes(_make_jpeg_bytes(1920, 1080, pattern=1))
+
+    zip_path, updated = build_artist_rich_data_zip(artist_dir, "artist_images.zip")
+    assert zip_path == artist_dir / "artist_images.zip"
+    assert updated is True
+
+    # Calling again with unchanged files should be a no-op
+    zip_path2, updated2 = build_artist_rich_data_zip(artist_dir, "artist_images.zip")
+    assert zip_path2 == zip_path
+    assert updated2 is False
+
+    # Adding a new image triggers rebuild
+    (artist_dir / "03_fanarttv.jpg").write_bytes(_make_jpeg_bytes(1920, 1080, pattern=2))
+    _, updated3 = build_artist_rich_data_zip(artist_dir, "artist_images.zip")
+    assert updated3 is True
+
+    mpl = """<?xml version="1.0" encoding="UTF-8"?>
+    <MPL Version="2.0">
+        <Item>
+            <Field Name="Key">5512388</Field>
+            <Field Name="Name">Good Time</Field>
+            <Field Name="Rich Data">7646852</Field>
+        </Item>
+        <Item>
+            <Field Name="Key">5512389</Field>
+            <Field Name="Name">Congratulations</Field>
+        </Item>
+        <Item>
+            <Field Name="Key">5512390</Field>
+            <Field Name="Name">Booklet Track</Field>
+            <Field Name="Rich Data">9999999</Field>
+        </Item>
+    </MPL>"""
+    items = parse_mcws_mpl_items(mpl)
+    assert len(items) == 3
+
+    client = JRiverClient(Config())
+    client.ensure_rich_data_zip_imported = MagicMock(return_value="7646852")
+    client.find_artist_audio_tracks = MagicMock(return_value=items)
+    client.set_file_info = MagicMock()
+
+    res = client.sync_artist_rich_data(
+        "Alex Lahey",
+        "/mnt/media/ArtistImages/Alex Lahey/artist_images.zip",
+        overwrite_existing=False,
+        dry_run=False,
+    )
+    assert res.tracks_total == 3
+    assert res.tracks_already_linked == 1
+    assert res.tracks_skipped_existing == 1
+    assert res.tracks_updated == 1
+    client.set_file_info.assert_called_once_with("5512389", "Rich Data", "7646852")
+
+
+def test_fallback_square_and_missing_only(tmp_path: Path) -> None:
+    cfg = Config(
+        output_dir=tmp_path / "output",
+        state_db=tmp_path / "state" / "curator.db",
+        enable_ai_curation=False,
+        embed_metadata_tags=False,
+        fallback_min_images=2,
+        fallback_min_width=800,
+        fallback_min_height=500,
+        fallback_min_aspect_ratio=0.95,
+    )
+
+    square_bytes = _make_jpeg_bytes(1000, 1000, pattern=0)
+    # Strict mode rejects 1000x1000 square; relaxed fallback mode accepts it
+    strict_img, _ = inspect_image(square_bytes, cfg, relaxed=False)
+    relaxed_img, reason = inspect_image(square_bytes, cfg, relaxed=True)
+    assert strict_img is None
+    assert relaxed_img is not None and reason == ""
+
+    # Pre-populate one artist so --missing-only skips it
+    existing_dir = cfg.output_dir / "Existing Band"
+    existing_dir.mkdir(parents=True)
+    (existing_dir / "01_fanarttv.jpg").write_bytes(_make_jpeg_bytes(1920, 1080, pattern=1))
+
+    pipeline = CurationPipeline(cfg)
+    try:
+        pipeline.aggregator.fetch_for_artist = MagicMock(
+            return_value=(
+                ArtistIdentity(name="#1 Dads", mbid="mbid-1dads"),
+                [
+                    ImageCandidate(
+                        url="https://example.test/deezer.jpg",
+                        source="deezer",
+                        priority=40,
+                        width_hint=1000,
+                        height_hint=1000,
+                        is_fallback=True,
+                    )
+                ],
+            )
+        )
+        with patch("curator.pipeline.download_image_bytes", return_value=square_bytes):
+            stats = pipeline.run(
+                artists=["Existing Band", "#1 Dads"],
+                missing_only=True,
+                force=True,
+                dry_run=False,
+            )
+        assert stats.artists_skipped == 1
+        assert stats.artists_processed == 1
+        assert stats.images_saved == 1
+        assert len(list((cfg.output_dir / "#1 Dads").glob("*.jpg"))) == 1
+    finally:
+        pipeline.close()
+
+
+def test_bandcamp_extract_and_searxng_filtering() -> None:
+    sample_html = """
+    <div id="customHeader"><img src="https://f4.bcbits.com/img/0012345_100.png" /></div>
+    <div class="artists-bio-pic">
+      <a class="popupImage" href="https://f4.bcbits.com/img/0099999_10.jpg">
+        <img class="band-photo" src="https://f4.bcbits.com/img/0099999_2.jpg" />
+      </a>
+    </div>
+    """
+    bc_cands = BandcampClient.extract_from_html(sample_html)
+    assert len(bc_cands) == 2
+    assert bc_cands[0].url == "https://f4.bcbits.com/img/0012345_100.png"
+    assert bc_cands[0].is_fallback is False
+    assert bc_cands[1].url == "https://f4.bcbits.com/img/0099999_10.jpg"
+    assert bc_cands[1].is_fallback is True
+
+    sx = SearXNGClient(Config(searxng_url="http://searxng:8080"), MagicMock())
+    sx_cands = sx.parse_results(
+        [
+            {"img_src": "https://media.gettyimages.com/photos/band.jpg", "resolution": "1920x1080"},
+            {"img_src": "https://cdn.example.com/tiny.jpg", "resolution": "300x200"},
+            {"img_src": "https://cdn.example.com/live-hd.jpg", "resolution": "1920 x 1080"},
+            {"img_src": "https://cdn.example.com/press-sq.jpg", "resolution": "1000x1000"},
+        ]
+    )
+    assert len(sx_cands) == 2
+    assert sx_cands[0].url == "https://cdn.example.com/live-hd.jpg"
+    assert sx_cands[0].is_fallback is False
+    assert sx_cands[1].url == "https://cdn.example.com/press-sq.jpg"
+    assert sx_cands[1].is_fallback is True
+
+
+def test_reject_image_blocklist_survives_force(tmp_path: Path) -> None:
+    cfg = Config(
+        output_dir=tmp_path / "output",
+        state_db=tmp_path / "state" / "curator.db",
+        enable_ai_curation=False,
+        embed_metadata_tags=False,
+        enable_rich_data_sync=False,
+        target_images_per_artist=5,
+    )
+    img_bad = _make_jpeg_bytes(1920, 1080, pattern=0)
+    img_good = _make_jpeg_bytes(1920, 1080, pattern=1)
+
+    pipeline = CurationPipeline(cfg)
+    try:
+        pipeline.aggregator.fetch_for_artist = MagicMock(
+            return_value=(
+                ArtistIdentity(name="Test Band", mbid="mbid-tb"),
+                [
+                    ImageCandidate(url="https://example.test/bad.jpg", source="searxng", priority=55),
+                    ImageCandidate(url="https://example.test/good.jpg", source="fanart.tv", priority=100),
+                ],
+            )
+        )
+        url_map = {
+            "https://example.test/bad.jpg": img_bad,
+            "https://example.test/good.jpg": img_good,
+        }
+        with patch("curator.pipeline.download_image_bytes", side_effect=lambda u, _s, _c: url_map[u]):
+            stats1 = pipeline.run(artists=["Test Band"], dry_run=False)
+        assert stats1.images_saved == 2
+
+        artist_dir = cfg.output_dir / "Test Band"
+        build_artist_rich_data_zip(artist_dir, cfg.rich_data_zip_name)
+        bad_file = next(p.name for p in artist_dir.glob("*searxng.jpg"))
+
+        res = reject_artist_image(cfg, "Test Band", bad_file)
+        assert res["ok"] is True
+        assert res["remaining"] == 1
+        assert res["zip_updated"] is True
+        assert not (artist_dir / bad_file).exists()
+
+        # Re-running with --force MUST NOT re-download the blocked URL or a re-hosted duplicate pHash
+        pipeline.aggregator.fetch_for_artist = MagicMock(
+            return_value=(
+                ArtistIdentity(name="Test Band", mbid="mbid-tb"),
+                [
+                    ImageCandidate(url="https://example.test/bad.jpg", source="searxng", priority=55),
+                    ImageCandidate(url="https://other-host.test/bad-copy.jpg", source="searxng", priority=55),
+                ],
+            )
+        )
+        with patch("curator.pipeline.download_image_bytes", return_value=img_bad):
+            stats2 = pipeline.run(artists=["Test Band"], force=True, dry_run=False)
+        assert stats2.images_saved == 0
+        assert len(list(artist_dir.glob("*.jpg"))) == 1
+    finally:
+        pipeline.close()
+

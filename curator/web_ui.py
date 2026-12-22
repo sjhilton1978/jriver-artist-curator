@@ -1,0 +1,604 @@
+"""Lightweight zero-dependency Web Review UI for flagging & permanently blocking bad images."""
+
+from __future__ import annotations
+
+import json
+import logging
+import mimetypes
+import threading
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import unquote, urlparse
+
+from .config import Config
+from .db import StateDB
+from .image_ops import (
+    build_artist_rich_data_zip,
+    compute_file_phash,
+    list_artist_image_files,
+    sanitize_folder_name,
+)
+from .jriver import JRiverClient
+
+logger = logging.getLogger(__name__)
+
+
+def reject_artist_image(
+    config: Config,
+    artist_name: str,
+    filename: str,
+    *,
+    reason: str = "user_rejected",
+) -> dict:
+    """Blocklist (URL + pHash), delete image from disk, and immediately rebuild artist_images.zip."""
+    if not filename or Path(filename).name != filename or filename.startswith("."):
+        raise ValueError("Invalid filename")
+
+    folder_name = sanitize_folder_name(artist_name)
+    artist_dir = (config.output_dir / folder_name).resolve()
+    root_dir = config.output_dir.resolve()
+    if root_dir not in artist_dir.parents:
+        raise ValueError("Invalid artist directory")
+
+    target_file = (artist_dir / filename).resolve()
+    if target_file.parent != artist_dir or not target_file.is_file():
+        raise FileNotFoundError(f"Image not found: {folder_name}/{filename}")
+
+    db = StateDB(config.state_db)
+    try:
+        cand_map = db.get_artist_candidates_by_filename(artist_name)
+        meta = cand_map.get(filename, {})
+        url = meta.get("url")
+        phash = meta.get("phash") or compute_file_phash(target_file)
+
+        block_id = db.add_to_blocklist(
+            artist_name,
+            url=url,
+            phash=phash,
+            filename=filename,
+            reason=reason or "user_rejected",
+        )
+        target_file.unlink()
+
+        remaining_files = list_artist_image_files(artist_dir)
+        remaining_count = len(remaining_files)
+        db.upsert_artist(
+            artist_name,
+            folder_name,
+            saved_count=remaining_count,
+            mark_checked=False,
+        )
+    finally:
+        db.close()
+
+    zip_path = artist_dir / config.rich_data_zip_name
+    zip_updated = False
+    if zip_path.exists() or config.enable_rich_data_sync:
+        _, zip_updated = build_artist_rich_data_zip(
+            artist_dir, config.rich_data_zip_name, allow_empty=zip_path.exists()
+        )
+
+    logger.info(
+        "[%s] User rejected & blocklisted %s (id=%d, phash=%s, remaining=%d, zip_updated=%s)",
+        artist_name,
+        filename,
+        block_id,
+        phash,
+        remaining_count,
+        zip_updated,
+    )
+    return {
+        "ok": True,
+        "artist": artist_name,
+        "filename": filename,
+        "blocklist_id": block_id,
+        "remaining": remaining_count,
+        "zip_updated": zip_updated,
+    }
+
+
+def _list_all_artists(config: Config) -> list[dict]:
+    db = StateDB(config.state_db)
+    try:
+        db_records = db.list_artists()
+    finally:
+        db.close()
+
+    by_folder: dict[str, dict] = {}
+    for rec in db_records:
+        artist_dir = config.output_dir / rec.folder_name
+        files = list_artist_image_files(artist_dir)
+        by_folder[rec.folder_name] = {
+            "name": rec.name,
+            "folder": rec.folder_name,
+            "count": len(files),
+            "has_zip": (artist_dir / config.rich_data_zip_name).is_file(),
+        }
+
+    if config.output_dir.exists():
+        for entry in config.output_dir.iterdir():
+            if not entry.is_dir() or entry.name.startswith(".") or entry.name.startswith("_"):
+                continue
+            if entry.name not in by_folder:
+                files = list_artist_image_files(entry)
+                by_folder[entry.name] = {
+                    "name": entry.name,
+                    "folder": entry.name,
+                    "count": len(files),
+                    "has_zip": (entry / config.rich_data_zip_name).is_file(),
+                }
+
+    return sorted(by_folder.values(), key=lambda item: item["name"].lower())
+
+
+def _list_artist_images(config: Config, artist_name: str) -> dict:
+    folder_name = sanitize_folder_name(artist_name)
+    artist_dir = config.output_dir / folder_name
+    files = list_artist_image_files(artist_dir)
+
+    db = StateDB(config.state_db)
+    try:
+        cand_map = db.get_artist_candidates_by_filename(artist_name)
+    finally:
+        db.close()
+
+    images: list[dict] = []
+    for path in files:
+        meta = cand_map.get(path.name, {})
+        images.append(
+            {
+                "filename": path.name,
+                "url": f"/media/{folder_name}/{path.name}",
+                "source": meta.get("source") or _infer_source_from_name(path.name),
+                "width": meta.get("width"),
+                "height": meta.get("height"),
+                "ai_score": meta.get("ai_score"),
+                "reason": meta.get("reason") or "",
+                "size_kb": round(path.stat().st_size / 1024),
+            }
+        )
+
+    return {
+        "artist": artist_name,
+        "folder": folder_name,
+        "count": len(images),
+        "has_zip": (artist_dir / config.rich_data_zip_name).is_file(),
+        "images": images,
+    }
+
+
+def _infer_source_from_name(filename: str) -> str:
+    stem = Path(filename).stem
+    parts = stem.split("_", 1)
+    return parts[1] if len(parts) == 2 else "local"
+
+
+_HTML_PAGE = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>JRiver Artist Image Reviewer</title>
+<style>
+  :root {
+    --bg: #0f1117; --panel: #171a22; --card: #1d212c; --border: #2a3040;
+    --text: #eef1f7; --muted: #93a0b8; --accent: #4c8dff; --danger: #e5484d;
+    --danger-hover: #f2555a; --ok: #30a46c;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+         background: var(--bg); color: var(--text); display: flex; flex-direction: column; height: 100vh; }
+  header { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: space-between;
+           padding: 12px 16px; background: var(--panel); border-bottom: 1px solid var(--border); }
+  header h1 { margin: 0; font-size: 16px; font-weight: 600; letter-spacing: 0.2px; }
+  .top-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  button { background: var(--card); color: var(--text); border: 1px solid var(--border);
+           border-radius: 8px; padding: 7px 12px; font-size: 13px; cursor: pointer; font-weight: 500; }
+  button:hover { border-color: var(--accent); }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button.danger { background: var(--danger); border-color: var(--danger); color: #fff; }
+  button.danger:hover { background: var(--danger-hover); }
+  button.active { border-color: var(--accent); color: var(--accent); }
+  .layout { display: flex; flex: 1; min-height: 0; }
+  aside { width: 290px; min-width: 240px; background: var(--panel); border-right: 1px solid var(--border);
+          display: flex; flex-direction: column; }
+  .sidebar-controls { padding: 10px; border-bottom: 1px solid var(--border); display: flex; flex-direction: column; gap: 8px; }
+  input[type="search"] { width: 100%; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--border);
+                         background: var(--bg); color: var(--text); font-size: 13px; }
+  .filter-row { display: flex; gap: 6px; flex-wrap: wrap; }
+  .filter-row button { flex: 1; padding: 5px 8px; font-size: 12px; }
+  #artistList { list-style: none; margin: 0; padding: 6px; overflow-y: auto; flex: 1; }
+  #artistList li { display: flex; justify-content: space-between; align-items: center; padding: 8px 10px;
+                   border-radius: 7px; cursor: pointer; font-size: 13px; gap: 8px; }
+  #artistList li:hover { background: var(--card); }
+  #artistList li.selected { background: rgba(76, 141, 255, 0.18); color: #fff; font-weight: 600; }
+  .badge { font-size: 11px; padding: 2px 7px; border-radius: 999px; background: var(--bg); color: var(--muted); }
+  .badge.zero { color: #f59e0b; }
+  main { flex: 1; overflow-y: auto; padding: 16px; }
+  .main-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
+               gap: 10px; margin-bottom: 14px; }
+  .main-head h2 { margin: 0; font-size: 20px; }
+  .sub { color: var(--muted); font-size: 13px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(290px, 1fr)); gap: 14px; }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; overflow: hidden;
+          display: flex; flex-direction: column; }
+  .thumb-wrap { position: relative; aspect-ratio: 16 / 9; background: #090b10; overflow: hidden; cursor: zoom-in; }
+  .thumb-wrap img { width: 100%; height: 100%; object-fit: contain; display: block; }
+  .card-body { padding: 10px 12px; display: flex; flex-direction: column; gap: 8px; }
+  .meta-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; font-size: 12px; color: var(--muted); }
+  .pill { background: var(--bg); border: 1px solid var(--border); padding: 2px 7px; border-radius: 6px; font-size: 11px; color: var(--text); }
+  .reason { font-size: 12px; color: var(--muted); line-height: 1.35; }
+  .card-foot { display: flex; justify-content: space-between; align-items: center; margin-top: 2px; }
+  .fname { font-size: 11px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 150px; }
+  #toast { position: fixed; bottom: 18px; right: 18px; background: var(--card); border: 1px solid var(--accent);
+           padding: 10px 14px; border-radius: 8px; font-size: 13px; display: none; z-index: 90; box-shadow: 0 8px 24px rgba(0,0,0,0.4); }
+  #lightbox { position: fixed; inset: 0; background: rgba(0,0,0,0.9); display: none; align-items: center;
+              justify-content: center; z-index: 100; padding: 20px; cursor: zoom-out; }
+  #lightbox img { max-width: 96vw; max-height: 92vh; object-fit: contain; border-radius: 6px; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); }
+  th { color: var(--muted); font-weight: 500; }
+  @media (max-width: 780px) {
+    .layout { flex-direction: column; }
+    aside { width: 100%; max-height: 36vh; border-right: none; border-bottom: 1px solid var(--border); }
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>JRiver Artist Image Reviewer</h1>
+  <div class="top-actions">
+    <button id="nowPlayingBtn" class="primary">▶ Now Playing</button>
+    <button id="blocklistTabBtn">Blocklist</button>
+    <button id="refreshBtn">↻ Refresh</button>
+  </div>
+</header>
+<div class="layout">
+  <aside>
+    <div class="sidebar-controls">
+      <input id="searchBox" type="search" placeholder="Filter artists..." />
+      <div class="filter-row">
+        <button data-filter="all" class="active">All</button>
+        <button data-filter="sparse">&lt; 5</button>
+        <button data-filter="zero">0</button>
+      </div>
+    </div>
+    <ul id="artistList"></ul>
+  </aside>
+  <main id="mainPane">
+    <div class="sub">Select an artist on the left, or click <strong>▶ Now Playing</strong> to jump straight to Theater View.</div>
+  </main>
+</div>
+<div id="toast"></div>
+<div id="lightbox" onclick="this.style.display='none'"><img id="lightboxImg" alt="Preview" /></div>
+<script>
+let allArtists = [];
+let activeFilter = "all";
+let selectedArtist = null;
+
+function toast(msg) {
+  const el = document.getElementById("toast");
+  el.textContent = msg;
+  el.style.display = "block";
+  clearTimeout(el._t);
+  el._t = setTimeout(() => { el.style.display = "none"; }, 3200);
+}
+
+function esc(s) {
+  return String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;","\\"":"&quot;","'":"&#39;"}[c]));
+}
+
+async function loadArtists() {
+  const res = await fetch("/api/artists");
+  allArtists = await res.json();
+  renderSidebar();
+}
+
+function renderSidebar() {
+  const q = document.getElementById("searchBox").value.trim().toLowerCase();
+  const ul = document.getElementById("artistList");
+  const filtered = allArtists.filter(a => {
+    if (q && !a.name.toLowerCase().includes(q)) return false;
+    if (activeFilter === "sparse") return a.count > 0 && a.count < 5;
+    if (activeFilter === "zero") return a.count === 0;
+    return true;
+  });
+  ul.innerHTML = filtered.map(a => `
+    <li class="${a.name === selectedArtist ? "selected" : ""}" data-artist="${esc(a.name)}">
+      <span>${esc(a.name)}</span>
+      <span class="badge ${a.count === 0 ? "zero" : ""}">${a.count}</span>
+    </li>
+  `).join("");
+  ul.querySelectorAll("li").forEach(li => {
+    li.onclick = () => selectArtist(li.dataset.artist);
+  });
+}
+
+async function selectArtist(name) {
+  selectedArtist = name;
+  renderSidebar();
+  const pane = document.getElementById("mainPane");
+  pane.innerHTML = `<div class="sub">Loading ${esc(name)}...</div>`;
+  const res = await fetch("/api/artists/" + encodeURIComponent(name) + "/images");
+  const data = await res.json();
+  if (!data.images.length) {
+    pane.innerHTML = `
+      <div class="main-head"><h2>${esc(data.artist)}</h2><span class="sub">0 images saved</span></div>
+      <div class="sub">No images on disk for this artist yet.</div>`;
+    return;
+  }
+  pane.innerHTML = `
+    <div class="main-head">
+      <h2>${esc(data.artist)}</h2>
+      <span class="sub">${data.count} image(s) ${data.has_zip ? "• Rich Data zip ready" : ""}</span>
+    </div>
+    <div class="grid">
+      ${data.images.map((img, idx) => `
+        <div class="card" id="card-${idx}">
+          <div class="thumb-wrap" data-url="${esc(img.url)}">
+            <img loading="lazy" src="${esc(img.url)}?t=${Date.now()}" alt="${esc(img.filename)}" />
+          </div>
+          <div class="card-body">
+            <div class="meta-row">
+              <span class="pill">${esc(img.source)}</span>
+              ${img.ai_score ? `<span class="pill">AI ${img.ai_score}/10</span>` : ""}
+              ${img.width && img.height ? `<span>${img.width}×${img.height}</span>` : ""}
+              <span>${img.size_kb} KB</span>
+            </div>
+            ${img.reason ? `<div class="reason">${esc(img.reason)}</div>` : ""}
+            <div class="card-foot">
+              <span class="fname" title="${esc(img.filename)}">${esc(img.filename)}</span>
+              <button class="danger reject-btn" data-card="card-${idx}" data-artist="${esc(data.artist)}" data-filename="${esc(img.filename)}">Reject &amp; Block</button>
+            </div>
+          </div>
+        </div>
+      `).join("")}
+    </div>`;
+  pane.querySelectorAll(".thumb-wrap").forEach(el => {
+    el.onclick = () => openLightbox(el.dataset.url);
+  });
+  pane.querySelectorAll(".reject-btn").forEach(btn => {
+    btn.onclick = () => rejectImage(btn.dataset.artist, btn.dataset.filename, btn.dataset.card);
+  });
+}
+
+function openLightbox(url) {
+  document.getElementById("lightboxImg").src = url;
+  document.getElementById("lightbox").style.display = "flex";
+}
+
+async function rejectImage(artist, filename, cardId) {
+  const card = document.getElementById(cardId);
+  if (card) card.style.opacity = "0.4";
+  const res = await fetch("/api/reject", {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({artist, filename}),
+  });
+  const data = await res.json();
+  if (!res.ok || !data.ok) {
+    if (card) card.style.opacity = "1";
+    toast("Reject failed: " + (data.error || res.status));
+    return;
+  }
+  if (card) card.remove();
+  const entry = allArtists.find(a => a.name === artist);
+  if (entry) entry.count = data.remaining;
+  renderSidebar();
+  toast(`Blocked ${filename}${data.zip_updated ? " & updated Rich Data zip" : ""}`);
+}
+
+async function jumpNowPlaying() {
+  toast("Checking JRiver Now Playing...");
+  const res = await fetch("/api/now-playing");
+  const data = await res.json();
+  if (!data.playing || !data.artist) {
+    toast("Nothing playing right now (or set JRIVER_PLAYBACK_URL in .env if playing on Linux client).");
+    return;
+  }
+  const match = allArtists.find(a => a.name.toLowerCase() === data.artist.toLowerCase());
+  toast(`Now Playing: ${data.artist}${data.track ? " — " + data.track : ""}`);
+  selectArtist(match ? match.name : data.artist);
+}
+
+async function showBlocklist() {
+  selectedArtist = null;
+  renderSidebar();
+  const res = await fetch("/api/blocklist");
+  const rows = await res.json();
+  const pane = document.getElementById("mainPane");
+  if (!rows.length) {
+    pane.innerHTML = `<div class="main-head"><h2>Permanent Blocklist</h2></div><div class="sub">No rejected images yet.</div>`;
+    return;
+  }
+  pane.innerHTML = `
+    <div class="main-head"><h2>Permanent Blocklist (${rows.length})</h2><span class="sub">Blocked by URL and pHash (immune to --force)</span></div>
+    <table>
+      <thead><tr><th>Artist</th><th>File</th><th>pHash</th><th>Blocked At</th><th></th></tr></thead>
+      <tbody>
+        ${rows.map(r => `
+          <tr id="blk-${r.id}">
+            <td>${esc(r.artist_name)}</td>
+            <td>${esc(r.filename || "")}</td>
+            <td><code>${esc(r.phash || "")}</code></td>
+            <td>${esc((r.blocked_at || "").slice(0, 19).replace("T", " "))}</td>
+            <td><button onclick="unblock(${r.id})">Unblock</button></td>
+          </tr>
+        `).join("")}
+      </tbody>
+    </table>`;
+}
+
+async function unblock(id) {
+  const res = await fetch("/api/blocklist/" + id, {method: "DELETE"});
+  if (res.ok) {
+    const tr = document.getElementById("blk-" + id);
+    if (tr) tr.remove();
+    toast("Removed from blocklist");
+  }
+}
+
+document.getElementById("searchBox").addEventListener("input", renderSidebar);
+document.querySelectorAll(".filter-row button").forEach(btn => {
+  btn.onclick = () => {
+    document.querySelectorAll(".filter-row button").forEach(b => b.classList.remove("active"));
+    btn.classList.add("active");
+    activeFilter = btn.dataset.filter;
+    renderSidebar();
+  };
+});
+document.getElementById("nowPlayingBtn").onclick = jumpNowPlaying;
+document.getElementById("blocklistTabBtn").onclick = showBlocklist;
+document.getElementById("refreshBtn").onclick = () => {
+  loadArtists().then(() => { if (selectedArtist) selectArtist(selectedArtist); });
+};
+
+loadArtists();
+</script>
+</body>
+</html>
+"""
+
+
+def _make_handler(config: Config):
+    jriver = JRiverClient(config)
+
+    class ReviewHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            logger.debug("web_ui %s - %s", self.address_string(), format % args)
+
+        def _send_json(self, payload: object, status: int = HTTPStatus.OK) -> None:
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _send_html(self, html_text: str) -> None:
+            raw = html_text.encode("utf-8")
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self) -> None:  # noqa: N802
+            path = urlparse(self.path).path
+            try:
+                if path == "/" or path == "/index.html":
+                    self._send_html(_HTML_PAGE)
+                    return
+
+                if path == "/api/artists":
+                    self._send_json(_list_all_artists(config))
+                    return
+
+                if path == "/api/now-playing":
+                    info = jriver.get_now_playing()
+                    if info:
+                        self._send_json({"playing": True, **info})
+                    else:
+                        self._send_json({"playing": False})
+                    return
+
+                if path == "/api/blocklist":
+                    db = StateDB(config.state_db)
+                    try:
+                        self._send_json(db.list_blocklist())
+                    finally:
+                        db.close()
+                    return
+
+                if path.startswith("/api/artists/") and path.endswith("/images"):
+                    raw_artist = path[len("/api/artists/") : -len("/images")]
+                    artist_name = unquote(raw_artist)
+                    self._send_json(_list_artist_images(config, artist_name))
+                    return
+
+                if path.startswith("/media/"):
+                    rel = unquote(path[len("/media/") :])
+                    parts = Path(rel).parts
+                    if len(parts) != 2:
+                        self.send_error(HTTPStatus.NOT_FOUND)
+                        return
+                    folder, filename = parts
+                    target = (config.output_dir / folder / filename).resolve()
+                    root = config.output_dir.resolve()
+                    if root not in target.parents or not target.is_file():
+                        self.send_error(HTTPStatus.NOT_FOUND)
+                        return
+                    ctype, _ = mimetypes.guess_type(str(target))
+                    data = target.read_bytes()
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", ctype or "application/octet-stream")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.send_header("Cache-Control", "no-cache")
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
+
+                self.send_error(HTTPStatus.NOT_FOUND)
+            except Exception as exc:
+                logger.exception("Web UI GET error for %s", path)
+                self._send_json({"error": str(exc)}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
+
+        def do_POST(self) -> None:  # noqa: N802
+            path = urlparse(self.path).path
+            if path != "/api/reject":
+                self.send_error(HTTPStatus.NOT_FOUND)
+                return
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+                artist = str(body.get("artist") or "").strip()
+                filename = str(body.get("filename") or "").strip()
+                reason = str(body.get("reason") or "user_rejected").strip()
+                if not artist or not filename:
+                    self._send_json(
+                        {"ok": False, "error": "artist and filename are required"},
+                        status=HTTPStatus.BAD_REQUEST,
+                    )
+                    return
+                res = reject_artist_image(config, artist, filename, reason=reason)
+                self._send_json(res)
+            except FileNotFoundError as exc:
+                self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.NOT_FOUND)
+            except ValueError as exc:
+                self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+            except Exception as exc:
+                logger.exception("Web UI POST /api/reject error")
+                self._send_json(
+                    {"ok": False, "error": str(exc)}, status=HTTPStatus.INTERNAL_SERVER_ERROR
+                )
+
+        def do_DELETE(self) -> None:  # noqa: N802
+            path = urlparse(self.path).path
+            if not path.startswith("/api/blocklist/"):
+                self.send_error(HTTPStatus.NOT_FOUND)
+                return
+            raw_id = path[len("/api/blocklist/") :]
+            if not raw_id.isdigit():
+                self._send_json({"ok": False, "error": "Invalid id"}, status=HTTPStatus.BAD_REQUEST)
+                return
+            db = StateDB(config.state_db)
+            try:
+                removed = db.remove_from_blocklist(int(raw_id))
+            finally:
+                db.close()
+            self._send_json({"ok": removed})
+
+    return ReviewHandler
+
+
+def start_web_ui_background(config: Config) -> ThreadingHTTPServer:
+    """Start the Web Review UI server in a background daemon thread."""
+    server = ThreadingHTTPServer((config.web_ui_host, config.web_ui_port), _make_handler(config))
+    thread = threading.Thread(target=server.serve_forever, name="web-ui", daemon=True)
+    thread.start()
+    logger.info(
+        "Web Review UI listening on http://%s:%d", config.web_ui_host, config.web_ui_port
+    )
+    return server
