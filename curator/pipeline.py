@@ -20,7 +20,7 @@ from .image_ops import (
     save_curated_jpeg,
     scan_existing_artist_images,
 )
-from .jriver import JRiverClient, RichDataSyncResult, discover_artists
+from .jriver import JRiverClient, RichDataSyncResult, discover_artists, join_jriver_path
 from .sources import CandidateAggregator, ImageCandidate
 
 logger = logging.getLogger(__name__)
@@ -198,7 +198,9 @@ class CurationPipeline:
                     len(existing_files),
                 )
 
-        jriver_zip_path = f"{self.config.jriver_rich_data_base_path}/{folder_name}/{zip_name}"
+        jriver_zip_path = join_jriver_path(
+            self.config.jriver_rich_data_base_path, folder_name, zip_name
+        )
         try:
             res = self.jriver.sync_artist_rich_data(
                 artist_name,

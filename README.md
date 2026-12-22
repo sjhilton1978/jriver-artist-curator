@@ -90,7 +90,7 @@ JRiver Media Center 36 allows Theater View's media slideshow (under **Options â†
    ```env
    ENABLE_RICH_DATA_SYNC=true
    RICH_DATA_ZIP_NAME=artist_images.zip
-   # Path as seen inside your JRiver Server container/host:
+   # Path as seen inside JRiver (e.g. /mnt/media/ArtistImages or D:\Media\ArtistImages):
    JRIVER_RICH_DATA_BASE_PATH=/mnt/media/ArtistImages
    RICH_DATA_OVERWRITE_EXISTING=false
    ```

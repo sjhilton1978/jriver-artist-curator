@@ -66,7 +66,7 @@ class Config:
     jriver_url: str = field(
         default_factory=lambda: os.getenv("JRIVER_URL", "http://jriver:52199").rstrip("/")
     )
-    # Optional separate MCWS URL for "Now Playing" (e.g. your Linux Theater View client IP if playback runs there)
+    # Optional separate MCWS URL for "Now Playing" (e.g. your Theater View client IP if playback runs there)
     jriver_playback_url: str = field(
         default_factory=lambda: (
             os.getenv("JRIVER_PLAYBACK_URL")
@@ -101,7 +101,7 @@ class Config:
             os.getenv("JRIVER_RICH_DATA_BASE_PATH")
             or os.getenv("JRIVER_IMPORT_PATH")
             or "/mnt/media/ArtistImages"
-        ).rstrip("/")
+        ).rstrip("/\\")
     )
     rich_data_overwrite_existing: bool = field(
         default_factory=lambda: _get_bool("RICH_DATA_OVERWRITE_EXISTING", False)

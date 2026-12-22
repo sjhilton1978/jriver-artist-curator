@@ -29,6 +29,21 @@ def _escape_mcws_value(value: str) -> str:
     return value.replace('"', '""')
 
 
+def join_jriver_path(base_path: str, *parts: str) -> str:
+    """Join JRiver server paths using '\\' for Windows/UNC base paths and '/' for POSIX."""
+    is_windows = "\\" in base_path or (len(base_path) >= 2 and base_path[1] == ":")
+    sep = "\\" if is_windows else "/"
+    cleaned = [base_path.rstrip("/\\")] + [p.strip("/\\") for p in parts if p]
+    return sep.join(cleaned)
+
+
+def _normalize_jriver_path(path: str) -> str:
+    """Normalize slash direction (and case on Windows paths) for filename comparison."""
+    is_windows = "\\" in path or (len(path) >= 2 and path[1] == ":")
+    norm = path.replace("\\", "/")
+    return norm.lower() if is_windows else norm
+
+
 def parse_mcws_mpl_items(xml_text: str) -> list[dict[str, str]]:
     """Parse JRiver `<MPL><Item><Field Name="...">...</Field></Item></MPL>` responses."""
     root = ET.fromstring(xml_text)
@@ -140,8 +155,9 @@ class JRiverClient:
         }
         resp = self.session.get(url, params=params, timeout=self.config.request_timeout_seconds)
         resp.raise_for_status()
+        expected = _normalize_jriver_path(jriver_path)
         for item in parse_mcws_mpl_items(resp.text):
-            if item.get("Filename") == jriver_path and item.get("Key"):
+            if _normalize_jriver_path(item.get("Filename", "")) == expected and item.get("Key"):
                 return item["Key"]
         return None
 

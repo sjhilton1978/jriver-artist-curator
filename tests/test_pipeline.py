@@ -20,6 +20,7 @@ from curator.image_ops import (
 from curator.jriver import (
     JRiverClient,
     discover_artists,
+    join_jriver_path,
     parse_mcws_mpl_items,
     parse_mcws_values_xml,
 )
@@ -270,6 +271,15 @@ def test_rich_data_zip_and_mcws_sync(tmp_path: Path) -> None:
     assert res.tracks_skipped_existing == 1
     assert res.tracks_updated == 1
     client.set_file_info.assert_called_once_with("5512389", "Rich Data", "7646852")
+
+    assert (
+        join_jriver_path("/mnt/media/ArtistImages/", "Alex Lahey", "artist_images.zip")
+        == "/mnt/media/ArtistImages/Alex Lahey/artist_images.zip"
+    )
+    assert (
+        join_jriver_path(r"D:\Media\ArtistImages\\", "Alex Lahey", "artist_images.zip")
+        == r"D:\Media\ArtistImages\Alex Lahey\artist_images.zip"
+    )
 
 
 def test_fallback_square_and_missing_only(tmp_path: Path) -> None:
