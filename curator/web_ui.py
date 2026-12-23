@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import io
 import json
 import logging
 import mimetypes
 import threading
+from functools import lru_cache
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote, urlparse
+
+from PIL import Image, ImageDraw
 
 from .config import Config
 from .db import StateDB
@@ -261,12 +265,89 @@ def _infer_source_from_name(filename: str) -> str:
     return parts[1] if len(parts) == 2 else "local"
 
 
+_FAVICON_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#1c2233"/>
+      <stop offset="100%" stop-color="#0d1017"/>
+    </linearGradient>
+    <linearGradient id="frame" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#6ea4ff"/>
+      <stop offset="100%" stop-color="#3b78f2"/>
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="60" height="60" rx="14" fill="url(#bg)" stroke="#2c354c" stroke-width="2"/>
+  <rect x="10" y="15" width="44" height="34" rx="6" fill="#131926" stroke="url(#frame)" stroke-width="3.5"/>
+  <polygon points="27,23 42,32 27,41" fill="#eef4ff"/>
+</svg>
+"""
+
+
+def _render_icon_image(size: int) -> Image.Image:
+    """Render the Framed Slideshow + Play Triangle icon supersampled at 4x for crisp edges."""
+    scale = 4
+    s = size * scale
+    img = Image.new("RGBA", (s, s), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+
+    # Rounded dark-slate tile with subtle border
+    pad = round(s * 0.03)
+    draw.rounded_rectangle(
+        [pad, pad, s - pad - 1, s - pad - 1],
+        radius=round(s * 0.22),
+        fill=(22, 27, 40, 255),
+        outline=(46, 56, 80, 255),
+        width=max(2, round(s * 0.03)),
+    )
+
+    # Electric-blue 16:9 gallery frame
+    fx1, fy1 = round(s * 0.155), round(s * 0.235)
+    fx2, fy2 = round(s * 0.845), round(s * 0.765)
+    draw.rounded_rectangle(
+        [fx1, fy1, fx2, fy2],
+        radius=round(s * 0.095),
+        fill=(18, 24, 38, 255),
+        outline=(76, 141, 255, 255),
+        width=max(3, round(s * 0.055)),
+    )
+
+    # Optically centered crisp play triangle
+    tri = [
+        (round(s * 0.42), round(s * 0.36)),
+        (round(s * 0.66), round(s * 0.50)),
+        (round(s * 0.42), round(s * 0.64)),
+    ]
+    draw.polygon(tri, fill=(238, 244, 255, 255))
+
+    return img.resize((size, size), Image.Resampling.LANCZOS)
+
+
+@lru_cache(maxsize=4)
+def _favicon_png_bytes(size: int) -> bytes:
+    buf = io.BytesIO()
+    _render_icon_image(size).save(buf, format="PNG", optimize=True)
+    return buf.getvalue()
+
+
+@lru_cache(maxsize=1)
+def _favicon_ico_bytes() -> bytes:
+    buf = io.BytesIO()
+    _render_icon_image(64).save(buf, format="ICO", sizes=[(16, 16), (32, 32), (48, 48)])
+    return buf.getvalue()
+
+
 _HTML_PAGE = """<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>JRiver Artist Image Reviewer</title>
+<meta name="theme-color" content="#0f1117" />
+<meta name="apple-mobile-web-app-title" content="JRiver Curator" />
+<link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+<link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png" />
+<link rel="shortcut icon" href="/favicon.ico" />
+<link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
+<title>JRiver Media Curator</title>
 <style>
   :root {
     --bg: #0f1117; --panel: #171a22; --card: #1d212c; --border: #2a3040;
@@ -278,7 +359,9 @@ _HTML_PAGE = """<!DOCTYPE html>
          background: var(--bg); color: var(--text); display: flex; flex-direction: column; height: 100vh; }
   header { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: space-between;
            padding: 12px 16px; background: var(--panel); border-bottom: 1px solid var(--border); }
-  header h1 { margin: 0; font-size: 16px; font-weight: 600; letter-spacing: 0.2px; }
+  header h1 { margin: 0; font-size: 16px; font-weight: 600; letter-spacing: 0.2px;
+              display: flex; align-items: center; gap: 8px; }
+  header h1 img { width: 22px; height: 22px; border-radius: 5px; display: block; }
   .top-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
   button { background: var(--card); color: var(--text); border: 1px solid var(--border);
            border-radius: 8px; padding: 7px 12px; font-size: 13px; cursor: pointer; font-weight: 500; }
@@ -334,7 +417,7 @@ _HTML_PAGE = """<!DOCTYPE html>
 </head>
 <body>
 <header>
-  <h1>JRiver Artist Image Reviewer</h1>
+  <h1><img src="/favicon.svg" alt="" />JRiver Media Curator</h1>
   <div class="top-actions">
     <button id="nowPlayingBtn" class="primary">▶ Now Playing</button>
     <button id="blocklistTabBtn">Blocklist</button>
@@ -594,11 +677,37 @@ def _make_handler(config: Config):
             self.end_headers()
             self.wfile.write(raw)
 
+        def _send_bytes(
+            self, raw: bytes, content_type: str, *, cache_control: str = "public, max-age=86400"
+        ) -> None:
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", cache_control)
+            self.end_headers()
+            self.wfile.write(raw)
+
         def do_GET(self) -> None:  # noqa: N802
             path = urlparse(self.path).path
             try:
                 if path == "/" or path == "/index.html":
                     self._send_html(_HTML_PAGE)
+                    return
+
+                if path == "/favicon.svg":
+                    self._send_bytes(_FAVICON_SVG.encode("utf-8"), "image/svg+xml; charset=utf-8")
+                    return
+
+                if path == "/favicon.ico":
+                    self._send_bytes(_favicon_ico_bytes(), "image/x-icon")
+                    return
+
+                if path == "/favicon-32.png":
+                    self._send_bytes(_favicon_png_bytes(32), "image/png")
+                    return
+
+                if path == "/apple-touch-icon.png":
+                    self._send_bytes(_favicon_png_bytes(180), "image/png")
                     return
 
                 if path == "/api/artists":
