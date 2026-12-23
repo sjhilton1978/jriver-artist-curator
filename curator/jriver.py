@@ -283,6 +283,11 @@ class JRiverClient:
             title = (item.get("Name") or "").strip()
             if not title:
                 continue
+            tmdb_id = (item.get("TheMovieDB ID") or "").strip() or None
+            imdb_id = (item.get("IMDb ID") or "").strip() or None
+            # Skip untitled purely numeric rip/stream filenames (e.g. "00000") unless an explicit ID is tagged
+            if title.isdigit() and not (tmdb_id or imdb_id):
+                continue
             year = self._extract_year(item.get("Date (readable)", ""))
             group_key = (title.lower(), year or "")
             if group_key not in grouped:
@@ -290,8 +295,8 @@ class JRiverClient:
                     media_kind="movie",
                     title=title,
                     year=year,
-                    tmdb_id=(item.get("TheMovieDB ID") or "").strip() or None,
-                    imdb_id=(item.get("IMDb ID") or "").strip() or None,
+                    tmdb_id=tmdb_id,
+                    imdb_id=imdb_id,
                     tracks=[],
                 )
             target = grouped[group_key]
@@ -321,14 +326,19 @@ class JRiverClient:
             series = (item.get("Series") or "").strip()
             if not series:
                 continue
+            tmdb_id = (item.get("TheMovieDB ID") or "").strip() or None
+            tvdb_id = (item.get("TheTVDB ID") or "").strip() or None
+            imdb_id = (item.get("IMDb ID") or "").strip() or None
+            if series.isdigit() and not (tmdb_id or tvdb_id or imdb_id):
+                continue
             key = series.lower()
             if key not in grouped:
                 grouped[key] = VideoTarget(
                     media_kind="tv",
                     title=series,
-                    tmdb_id=(item.get("TheMovieDB ID") or "").strip() or None,
-                    tvdb_id=(item.get("TheTVDB ID") or "").strip() or None,
-                    imdb_id=(item.get("IMDb ID") or "").strip() or None,
+                    tmdb_id=tmdb_id,
+                    tvdb_id=tvdb_id,
+                    imdb_id=imdb_id,
                     tracks=[],
                 )
             target = grouped[key]

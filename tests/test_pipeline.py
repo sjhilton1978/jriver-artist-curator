@@ -359,6 +359,7 @@ def test_bandcamp_extract_and_searxng_filtering() -> None:
     sx_cands = sx.parse_results(
         [
             {"img_src": "https://media.gettyimages.com/photos/band.jpg", "resolution": "1920x1080"},
+            {"img_src": "https://preview.redd.it/thumb.png?width=140&height=79"},
             {"img_src": "https://cdn.example.com/tiny.jpg", "resolution": "300x200"},
             {"img_src": "https://cdn.example.com/live-hd.jpg", "resolution": "1920 x 1080"},
             {"img_src": "https://cdn.example.com/press-sq.jpg", "resolution": "1000x1000"},

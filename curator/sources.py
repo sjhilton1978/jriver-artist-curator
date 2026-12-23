@@ -966,6 +966,9 @@ class SearXNGClient:
         "flaticon.",
         "icons8.",
         "svgrepo.",
+        "thumbs.redditmedia.",
+        "preview.redd.it",
+        "external-preview.redd.it",
     )
     _BLOCKED_EXTS = (".svg", ".ico", ".gif")
 
