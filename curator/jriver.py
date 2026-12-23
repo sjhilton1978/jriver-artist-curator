@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from pathlib import Path
@@ -10,6 +11,7 @@ from pathlib import Path
 import requests
 
 from .config import Config
+from .video_sources import VideoTarget
 
 logger = logging.getLogger(__name__)
 
@@ -202,16 +204,17 @@ class JRiverClient:
                 f"JRiver MCWS File/SetInfo failed for Key={file_key} ({status}): {info}"
             )
 
-    def sync_artist_rich_data(
+    def sync_tracks_rich_data(
         self,
-        artist_name: str,
+        label: str,
+        tracks: list[dict[str, str]],
         jriver_zip_path: str,
         *,
         overwrite_existing: bool = False,
         dry_run: bool = False,
     ) -> RichDataSyncResult:
-        """Import jriver_zip_path if needed and link its Key to all audio tracks by artist_name."""
-        result = RichDataSyncResult(artist_name=artist_name)
+        """Import jriver_zip_path if needed and link its Key to the supplied track dicts."""
+        result = RichDataSyncResult(artist_name=label)
         if dry_run:
             zip_key = self.find_file_key_by_filename(jriver_zip_path)
         else:
@@ -221,8 +224,6 @@ class JRiverClient:
                     f"Could not import or locate Rich Data zip in JRiver: {jriver_zip_path}"
                 )
         result.zip_key = zip_key
-
-        tracks = self.find_artist_audio_tracks(artist_name)
         result.tracks_total = len(tracks)
 
         for track in tracks:
@@ -243,8 +244,133 @@ class JRiverClient:
 
         return result
 
+    def sync_artist_rich_data(
+        self,
+        artist_name: str,
+        jriver_zip_path: str,
+        *,
+        overwrite_existing: bool = False,
+        dry_run: bool = False,
+    ) -> RichDataSyncResult:
+        """Import jriver_zip_path if needed and link its Key to all audio tracks by artist_name."""
+        tracks = self.find_artist_audio_tracks(artist_name)
+        return self.sync_tracks_rich_data(
+            artist_name,
+            tracks,
+            jriver_zip_path,
+            overwrite_existing=overwrite_existing,
+            dry_run=dry_run,
+        )
+
+    @staticmethod
+    def _extract_year(raw: str) -> str | None:
+        m = re.search(r"\b(19\d{2}|20\d{2})\b", raw or "")
+        return m.group(1) if m else None
+
+    def discover_movies(self) -> list[VideoTarget]:
+        """Query JRiver MCWS for movies and group multi-copy files by (Name, Year)."""
+        url = f"{self.config.jriver_url}/MCWS/v1/Files/Search"
+        params = {
+            "Query": self.config.jriver_movie_filter,
+            "Fields": "Key,Name,Date (readable),IMDb ID,TheMovieDB ID,Rich Data",
+        }
+        resp = self.session.get(url, params=params, timeout=self.config.request_timeout_seconds)
+        resp.raise_for_status()
+        items = parse_mcws_mpl_items(resp.text)
+
+        grouped: dict[tuple[str, str], VideoTarget] = {}
+        for item in items:
+            title = (item.get("Name") or "").strip()
+            if not title:
+                continue
+            year = self._extract_year(item.get("Date (readable)", ""))
+            group_key = (title.lower(), year or "")
+            if group_key not in grouped:
+                grouped[group_key] = VideoTarget(
+                    media_kind="movie",
+                    title=title,
+                    year=year,
+                    tmdb_id=(item.get("TheMovieDB ID") or "").strip() or None,
+                    imdb_id=(item.get("IMDb ID") or "").strip() or None,
+                    tracks=[],
+                )
+            target = grouped[group_key]
+            if not target.tmdb_id and item.get("TheMovieDB ID"):
+                target.tmdb_id = item["TheMovieDB ID"].strip()
+            if not target.imdb_id and item.get("IMDb ID"):
+                target.imdb_id = item["IMDb ID"].strip()
+            target.tracks.append(item)
+
+        movies = sorted(grouped.values(), key=lambda t: t.display_name.lower())
+        logger.info("JRiver MCWS discovered %d movie(s) across %d file(s).", len(movies), len(items))
+        return movies
+
+    def discover_tv_series(self) -> list[VideoTarget]:
+        """Query JRiver MCWS for TV episodes and group them by Series."""
+        url = f"{self.config.jriver_url}/MCWS/v1/Files/Search"
+        params = {
+            "Query": self.config.jriver_tv_filter,
+            "Fields": "Key,Series,Name,TheTVDB ID,TheMovieDB ID,IMDb ID,Rich Data",
+        }
+        resp = self.session.get(url, params=params, timeout=self.config.request_timeout_seconds)
+        resp.raise_for_status()
+        items = parse_mcws_mpl_items(resp.text)
+
+        grouped: dict[str, VideoTarget] = {}
+        for item in items:
+            series = (item.get("Series") or "").strip()
+            if not series:
+                continue
+            key = series.lower()
+            if key not in grouped:
+                grouped[key] = VideoTarget(
+                    media_kind="tv",
+                    title=series,
+                    tmdb_id=(item.get("TheMovieDB ID") or "").strip() or None,
+                    tvdb_id=(item.get("TheTVDB ID") or "").strip() or None,
+                    imdb_id=(item.get("IMDb ID") or "").strip() or None,
+                    tracks=[],
+                )
+            target = grouped[key]
+            if not target.tmdb_id and item.get("TheMovieDB ID"):
+                target.tmdb_id = item["TheMovieDB ID"].strip()
+            if not target.tvdb_id and item.get("TheTVDB ID"):
+                target.tvdb_id = item["TheTVDB ID"].strip()
+            if not target.imdb_id and item.get("IMDb ID"):
+                target.imdb_id = item["IMDb ID"].strip()
+            target.tracks.append(item)
+
+        shows = sorted(grouped.values(), key=lambda t: t.title.lower())
+        logger.info("JRiver MCWS discovered %d TV series across %d episode(s).", len(shows), len(items))
+        return shows
+
+    def discover_music_videos(self) -> dict[str, list[dict[str, str]]]:
+        """Query JRiver MCWS for Music Videos grouped by Album Artist / Artist."""
+        url = f"{self.config.jriver_url}/MCWS/v1/Files/Search"
+        params = {
+            "Query": self.config.jriver_music_video_filter,
+            "Fields": "Key,Name,Artist,Album Artist,Rich Data",
+        }
+        resp = self.session.get(url, params=params, timeout=self.config.request_timeout_seconds)
+        resp.raise_for_status()
+        items = parse_mcws_mpl_items(resp.text)
+
+        grouped: dict[str, list[dict[str, str]]] = {}
+        for item in items:
+            raw_artist = (item.get("Album Artist") or item.get("Artist") or "").strip()
+            artist = raw_artist.split(";")[0].strip() if raw_artist else ""
+            if not artist:
+                continue
+            grouped.setdefault(artist, []).append(item)
+        logger.info(
+            "JRiver MCWS discovered %d music video artist(s) across %d file(s).",
+            len(grouped),
+            len(items),
+        )
+        return grouped
+
     def get_now_playing(self) -> dict[str, str] | None:
-        """Query MCWS Playback/Info (checking JRIVER_PLAYBACK_URL) for the currently playing artist."""
+        """Query MCWS Playback/Info (checking JRIVER_PLAYBACK_URL) for currently playing media."""
         base = self.config.jriver_playback_url or self.config.jriver_url
         try:
             resp = self.session.get(
@@ -269,13 +395,19 @@ class JRiverClient:
         album_artist = info.get("Album Artist", "")
         name = info.get("Name", "")
         file_key = info.get("FileKey", "")
+        media_type = ""
+        media_sub_type = ""
+        series = ""
+        year = ""
 
-        # Fetch Album Artist from server if Playback/Info only included track Artist
-        if file_key and file_key != "-1" and not album_artist:
+        if file_key and file_key != "-1":
             try:
                 g_resp = self.session.get(
                     f"{self.config.jriver_url}/MCWS/v1/File/GetInfo",
-                    params={"File": file_key, "Fields": "Album Artist,Artist,Name"},
+                    params={
+                        "File": file_key,
+                        "Fields": "Album Artist,Artist,Name,Media Type,Media Sub Type,Series,Date (readable)",
+                    },
                     timeout=min(5, self.config.request_timeout_seconds),
                 )
                 if g_resp.status_code == 200:
@@ -284,14 +416,42 @@ class JRiverClient:
                         album_artist = items[0].get("Album Artist", "") or album_artist
                         artist = items[0].get("Artist", "") or artist
                         name = items[0].get("Name", "") or name
+                        media_type = items[0].get("Media Type", "")
+                        media_sub_type = items[0].get("Media Sub Type", "")
+                        series = items[0].get("Series", "")
+                        year = self._extract_year(items[0].get("Date (readable)", "")) or ""
             except Exception:
                 pass
+
+        if media_type.lower() == "video":
+            sub_low = media_sub_type.lower()
+            if sub_low == "tv show" and series:
+                return {
+                    "status": state,
+                    "media_kind": "tv",
+                    "item_key": f"tv:{series}",
+                    "artist": series,
+                    "track": name,
+                    "file_key": file_key,
+                }
+            if sub_low == "movie" and name:
+                display = f"{name} ({year})" if year else name
+                return {
+                    "status": state,
+                    "media_kind": "movie",
+                    "item_key": f"movie:{display}",
+                    "artist": display,
+                    "track": name,
+                    "file_key": file_key,
+                }
 
         chosen_artist = album_artist or artist
         if not chosen_artist:
             return None
         return {
             "status": state,
+            "media_kind": "music",
+            "item_key": chosen_artist,
             "artist": chosen_artist,
             "track": name,
             "file_key": file_key,

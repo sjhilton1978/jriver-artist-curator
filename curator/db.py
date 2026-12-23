@@ -21,6 +21,20 @@ class ArtistRecord:
     saved_count: int
 
 
+@dataclass
+class VideoRecord:
+    item_key: str        # e.g. "movie:The Matrix (1999)" or "tv:Breaking Bad"
+    media_kind: str      # "movie" or "tv"
+    title: str
+    year: str | None
+    tmdb_id: str | None
+    tvdb_id: str | None
+    imdb_id: str | None
+    folder_rel: str      # e.g. "_movies/The Matrix (1999)" or "_tv/Breaking Bad"
+    last_checked: str | None
+    saved_count: int
+
+
 class StateDB:
     def __init__(self, db_path: Path) -> None:
         self.db_path = db_path
@@ -79,6 +93,39 @@ class StateDB:
             CREATE INDEX IF NOT EXISTS idx_blocklist_artist ON blocklist(artist_name);
             CREATE INDEX IF NOT EXISTS idx_blocklist_url ON blocklist(url);
             CREATE INDEX IF NOT EXISTS idx_blocklist_phash ON blocklist(phash);
+
+            CREATE TABLE IF NOT EXISTS video_items (
+                item_key TEXT PRIMARY KEY,
+                media_kind TEXT NOT NULL,
+                title TEXT NOT NULL,
+                year TEXT,
+                tmdb_id TEXT,
+                tvdb_id TEXT,
+                imdb_id TEXT,
+                folder_rel TEXT NOT NULL,
+                last_checked TEXT,
+                saved_count INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS video_candidates (
+                url TEXT PRIMARY KEY,
+                item_key TEXT NOT NULL,
+                source TEXT NOT NULL,
+                status TEXT NOT NULL,
+                width INTEGER,
+                height INTEGER,
+                phash TEXT,
+                ai_relevant INTEGER,
+                ai_watermark INTEGER,
+                ai_score INTEGER,
+                reason TEXT,
+                local_path TEXT,
+                checked_at TEXT NOT NULL,
+                FOREIGN KEY (item_key) REFERENCES video_items(item_key) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_video_candidates_item ON video_candidates(item_key);
+            CREATE INDEX IF NOT EXISTS idx_video_candidates_status ON video_candidates(status);
             """
         )
         self.conn.commit()
@@ -217,17 +264,28 @@ class StateDB:
         artists_with_images = self.conn.execute(
             "SELECT COUNT(*) FROM artists WHERE saved_count > 0"
         ).fetchone()[0]
+        videos_total = self.conn.execute("SELECT COUNT(*) FROM video_items").fetchone()[0]
+        videos_with_images = self.conn.execute(
+            "SELECT COUNT(*) FROM video_items WHERE saved_count > 0"
+        ).fetchone()[0]
         blocked_total = self.conn.execute("SELECT COUNT(*) FROM blocklist").fetchone()[0]
         status_rows = self.conn.execute(
             "SELECT status, COUNT(*) AS cnt FROM candidates GROUP BY status"
         ).fetchall()
+        video_status_rows = self.conn.execute(
+            "SELECT status, COUNT(*) AS cnt FROM video_candidates GROUP BY status"
+        ).fetchall()
         summary = {
             "artists_tracked": artists_total,
             "artists_with_images": artists_with_images,
+            "videos_tracked": videos_total,
+            "videos_with_images": videos_with_images,
             "blocklist_entries": blocked_total,
         }
         for r in status_rows:
             summary[f"candidates_{r['status']}"] = r["cnt"]
+        for r in video_status_rows:
+            summary[f"video_candidates_{r['status']}"] = r["cnt"]
         return summary
 
     def add_to_blocklist(
@@ -249,6 +307,10 @@ class StateDB:
         if url:
             self.conn.execute(
                 "UPDATE candidates SET status = 'blocked_user', reason = ? WHERE url = ?",
+                (reason, url),
+            )
+            self.conn.execute(
+                "UPDATE video_candidates SET status = 'blocked_user', reason = ? WHERE url = ?",
                 (reason, url),
             )
         self.conn.commit()
@@ -322,3 +384,226 @@ class StateDB:
         cur = self.conn.execute("DELETE FROM blocklist WHERE id = ?", (entry_id,))
         self.conn.commit()
         return cur.rowcount > 0
+
+    # --- Video item tracking (Movies & TV Series) ---
+
+    def get_video_item(self, item_key: str) -> VideoRecord | None:
+        row = self.conn.execute(
+            """
+            SELECT item_key, media_kind, title, year, tmdb_id, tvdb_id, imdb_id,
+                   folder_rel, last_checked, saved_count
+            FROM video_items WHERE item_key = ?
+            """,
+            (item_key,),
+        ).fetchone()
+        if row is None:
+            return None
+        return VideoRecord(
+            item_key=row["item_key"],
+            media_kind=row["media_kind"],
+            title=row["title"],
+            year=row["year"],
+            tmdb_id=row["tmdb_id"],
+            tvdb_id=row["tvdb_id"],
+            imdb_id=row["imdb_id"],
+            folder_rel=row["folder_rel"],
+            last_checked=row["last_checked"],
+            saved_count=row["saved_count"],
+        )
+
+    def upsert_video_item(
+        self,
+        *,
+        item_key: str,
+        media_kind: str,
+        title: str,
+        folder_rel: str,
+        year: str | None = None,
+        tmdb_id: str | None = None,
+        tvdb_id: str | None = None,
+        imdb_id: str | None = None,
+        saved_count: int | None = None,
+        mark_checked: bool = False,
+    ) -> None:
+        now = _utc_now() if mark_checked else None
+        existing = self.get_video_item(item_key)
+        if existing is None:
+            self.conn.execute(
+                """
+                INSERT INTO video_items (
+                    item_key, media_kind, title, year, tmdb_id, tvdb_id, imdb_id,
+                    folder_rel, last_checked, saved_count
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    item_key,
+                    media_kind,
+                    title,
+                    year,
+                    tmdb_id,
+                    tvdb_id,
+                    imdb_id,
+                    folder_rel,
+                    now,
+                    saved_count or 0,
+                ),
+            )
+        else:
+            self.conn.execute(
+                """
+                UPDATE video_items
+                SET title = ?,
+                    year = COALESCE(?, year),
+                    tmdb_id = COALESCE(?, tmdb_id),
+                    tvdb_id = COALESCE(?, tvdb_id),
+                    imdb_id = COALESCE(?, imdb_id),
+                    folder_rel = ?,
+                    last_checked = COALESCE(?, last_checked),
+                    saved_count = COALESCE(?, saved_count)
+                WHERE item_key = ?
+                """,
+                (title, year, tmdb_id, tvdb_id, imdb_id, folder_rel, now, saved_count, item_key),
+            )
+        self.conn.commit()
+
+    def should_skip_video(self, item_key: str, target_count: int, recheck_days: int) -> bool:
+        rec = self.get_video_item(item_key)
+        if rec is None or rec.last_checked is None:
+            return False
+        if rec.saved_count >= target_count:
+            return True
+        try:
+            checked_dt = datetime.fromisoformat(rec.last_checked)
+        except ValueError:
+            return False
+        return datetime.now(timezone.utc) - checked_dt < timedelta(days=recheck_days)
+
+    def has_seen_video_url(self, url: str) -> bool:
+        row = self.conn.execute(
+            "SELECT 1 FROM video_candidates WHERE url = ?", (url,)
+        ).fetchone()
+        return row is not None
+
+    def get_saved_video_phashes(self, item_key: str) -> list[str]:
+        rows = self.conn.execute(
+            """
+            SELECT phash FROM video_candidates
+            WHERE item_key = ? AND status = 'saved' AND phash IS NOT NULL
+            """,
+            (item_key,),
+        ).fetchall()
+        return [r["phash"] for r in rows]
+
+    def record_video_candidate(
+        self,
+        *,
+        url: str,
+        item_key: str,
+        source: str,
+        status: str,
+        width: int | None = None,
+        height: int | None = None,
+        phash: str | None = None,
+        ai_relevant: bool | None = None,
+        ai_watermark: bool | None = None,
+        ai_score: int | None = None,
+        reason: str = "",
+        local_path: str | None = None,
+    ) -> None:
+        self.conn.execute(
+            """
+            INSERT INTO video_candidates (
+                url, item_key, source, status, width, height, phash,
+                ai_relevant, ai_watermark, ai_score, reason, local_path, checked_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(url) DO UPDATE SET
+                status = excluded.status,
+                width = excluded.width,
+                height = excluded.height,
+                phash = excluded.phash,
+                ai_relevant = excluded.ai_relevant,
+                ai_watermark = excluded.ai_watermark,
+                ai_score = excluded.ai_score,
+                reason = excluded.reason,
+                local_path = excluded.local_path,
+                checked_at = excluded.checked_at
+            """,
+            (
+                url,
+                item_key,
+                source,
+                status,
+                width,
+                height,
+                phash,
+                None if ai_relevant is None else int(ai_relevant),
+                None if ai_watermark is None else int(ai_watermark),
+                ai_score,
+                reason,
+                local_path,
+                _utc_now(),
+            ),
+        )
+        self.conn.commit()
+
+    def get_video_candidates_by_filename(self, item_key: str) -> dict[str, dict]:
+        rows = self.conn.execute(
+            """
+            SELECT url, source, width, height, phash, ai_score, reason, local_path
+            FROM video_candidates
+            WHERE item_key = ? AND local_path IS NOT NULL
+            """,
+            (item_key,),
+        ).fetchall()
+        result: dict[str, dict] = {}
+        for r in rows:
+            fname = Path(r["local_path"]).name
+            result[fname] = {
+                "url": r["url"],
+                "source": r["source"],
+                "width": r["width"],
+                "height": r["height"],
+                "phash": r["phash"],
+                "ai_score": r["ai_score"],
+                "reason": r["reason"] or "",
+            }
+        return result
+
+    def list_video_items(self, media_kind: str | None = None) -> list[VideoRecord]:
+        if media_kind:
+            rows = self.conn.execute(
+                """
+                SELECT item_key, media_kind, title, year, tmdb_id, tvdb_id, imdb_id,
+                       folder_rel, last_checked, saved_count
+                FROM video_items
+                WHERE media_kind = ?
+                ORDER BY LOWER(title)
+                """,
+                (media_kind,),
+            ).fetchall()
+        else:
+            rows = self.conn.execute(
+                """
+                SELECT item_key, media_kind, title, year, tmdb_id, tvdb_id, imdb_id,
+                       folder_rel, last_checked, saved_count
+                FROM video_items
+                ORDER BY media_kind, LOWER(title)
+                """
+            ).fetchall()
+        return [
+            VideoRecord(
+                item_key=r["item_key"],
+                media_kind=r["media_kind"],
+                title=r["title"],
+                year=r["year"],
+                tmdb_id=r["tmdb_id"],
+                tvdb_id=r["tvdb_id"],
+                imdb_id=r["imdb_id"],
+                folder_rel=r["folder_rel"],
+                last_checked=r["last_checked"],
+                saved_count=r["saved_count"],
+            )
+            for r in rows
+        ]

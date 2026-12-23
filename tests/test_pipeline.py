@@ -31,6 +31,7 @@ from curator.sources import (
     ImageCandidate,
     SearXNGClient,
 )
+from curator.video_sources import VideoIdentity, VideoTarget
 from curator.web_ui import reject_artist_image
 
 
@@ -425,6 +426,53 @@ def test_reject_image_blocklist_survives_force(tmp_path: Path) -> None:
             stats2 = pipeline.run(artists=["Test Band"], force=True, dry_run=False)
         assert stats2.images_saved == 0
         assert len(list(artist_dir.glob("*.jpg"))) == 1
+    finally:
+        pipeline.close()
+
+
+def test_video_curation_and_reject_blocklist(tmp_path: Path) -> None:
+    cfg = Config(
+        output_dir=tmp_path / "output",
+        state_db=tmp_path / "state" / "curator.db",
+        enable_ai_curation=False,
+        embed_metadata_tags=False,
+        enable_rich_data_sync=False,
+        enable_video_curation=True,
+        target_images_per_video=3,
+    )
+    backdrop_a = _make_jpeg_bytes(1920, 1080, pattern=0)
+    backdrop_b = _make_jpeg_bytes(1920, 1080, pattern=1)
+    movie = VideoTarget(media_kind="movie", title="The Matrix", year="1999", tracks=[{"Key": "101"}])
+
+    pipeline = CurationPipeline(cfg)
+    try:
+        pipeline.jriver.discover_movies = MagicMock(return_value=[movie])
+        pipeline.video_aggregator.fetch_for_video = MagicMock(
+            return_value=(
+                VideoIdentity(media_kind="movie", title="The Matrix", year="1999", tmdb_id="603"),
+                [
+                    ImageCandidate(url="https://tmdb.test/a.jpg", source="tmdb", priority=100),
+                    ImageCandidate(url="https://fanart.test/b.jpg", source="fanart.tv", priority=95),
+                ],
+            )
+        )
+        url_map = {
+            "https://tmdb.test/a.jpg": backdrop_a,
+            "https://fanart.test/b.jpg": backdrop_b,
+        }
+        with patch("curator.pipeline.download_image_bytes", side_effect=lambda u, _s, _c: url_map[u]):
+            stats = pipeline.run(media="movies", dry_run=False)
+        assert stats.images_saved == 2
+
+        movie_dir = cfg.output_dir / "_movies" / "The Matrix (1999)"
+        saved = sorted(movie_dir.glob("*.jpg"))
+        assert len(saved) == 2
+
+        build_artist_rich_data_zip(movie_dir, cfg.movie_zip_name)
+        res = reject_artist_image(cfg, "The Matrix (1999)", saved[0].name, media_kind="movie")
+        assert res["ok"] is True
+        assert res["remaining"] == 1
+        assert res["zip_updated"] is True
     finally:
         pipeline.close()
 

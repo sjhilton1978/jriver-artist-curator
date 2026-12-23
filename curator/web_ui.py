@@ -24,36 +24,70 @@ from .jriver import JRiverClient
 logger = logging.getLogger(__name__)
 
 
+def _resolve_media_dir(
+    config: Config, item_name: str, media_kind: str = "music"
+) -> tuple[Path, str, str, str]:
+    """Return (dir_path, folder_rel, zip_name, db_key) for music, movie, or tv."""
+    folder_name = sanitize_folder_name(item_name)
+    if media_kind == "movie":
+        subdir = config.video_movies_subdir
+        return (
+            config.output_dir / subdir / folder_name,
+            f"{subdir}/{folder_name}",
+            config.movie_zip_name,
+            f"movie:{item_name}",
+        )
+    if media_kind == "tv":
+        subdir = config.video_tv_subdir
+        return (
+            config.output_dir / subdir / folder_name,
+            f"{subdir}/{folder_name}",
+            config.tv_zip_name,
+            f"tv:{item_name}",
+        )
+    return (
+        config.output_dir / folder_name,
+        folder_name,
+        config.rich_data_zip_name,
+        item_name,
+    )
+
+
 def reject_artist_image(
     config: Config,
     artist_name: str,
     filename: str,
     *,
     reason: str = "user_rejected",
+    media_kind: str = "music",
 ) -> dict:
-    """Blocklist (URL + pHash), delete image from disk, and immediately rebuild artist_images.zip."""
+    """Blocklist (URL + pHash), delete image from disk, and immediately rebuild Rich Data zip."""
     if not filename or Path(filename).name != filename or filename.startswith("."):
         raise ValueError("Invalid filename")
 
-    folder_name = sanitize_folder_name(artist_name)
-    artist_dir = (config.output_dir / folder_name).resolve()
+    raw_dir, folder_rel, zip_name, db_key = _resolve_media_dir(config, artist_name, media_kind)
+    item_dir = raw_dir.resolve()
     root_dir = config.output_dir.resolve()
-    if root_dir not in artist_dir.parents:
-        raise ValueError("Invalid artist directory")
+    if root_dir not in item_dir.parents:
+        raise ValueError("Invalid media directory")
 
-    target_file = (artist_dir / filename).resolve()
-    if target_file.parent != artist_dir or not target_file.is_file():
-        raise FileNotFoundError(f"Image not found: {folder_name}/{filename}")
+    target_file = (item_dir / filename).resolve()
+    if target_file.parent != item_dir or not target_file.is_file():
+        raise FileNotFoundError(f"Image not found: {folder_rel}/{filename}")
 
     db = StateDB(config.state_db)
     try:
-        cand_map = db.get_artist_candidates_by_filename(artist_name)
+        cand_map = (
+            db.get_video_candidates_by_filename(db_key)
+            if media_kind in {"movie", "tv"}
+            else db.get_artist_candidates_by_filename(artist_name)
+        )
         meta = cand_map.get(filename, {})
         url = meta.get("url")
         phash = meta.get("phash") or compute_file_phash(target_file)
 
         block_id = db.add_to_blocklist(
-            artist_name,
+            db_key,
             url=url,
             phash=phash,
             filename=filename,
@@ -61,27 +95,39 @@ def reject_artist_image(
         )
         target_file.unlink()
 
-        remaining_files = list_artist_image_files(artist_dir)
+        remaining_files = list_artist_image_files(item_dir)
         remaining_count = len(remaining_files)
-        db.upsert_artist(
-            artist_name,
-            folder_name,
-            saved_count=remaining_count,
-            mark_checked=False,
-        )
+        if media_kind in {"movie", "tv"}:
+            rec = db.get_video_item(db_key)
+            db.upsert_video_item(
+                item_key=db_key,
+                media_kind=media_kind,
+                title=rec.title if rec else artist_name,
+                year=rec.year if rec else None,
+                folder_rel=folder_rel,
+                saved_count=remaining_count,
+                mark_checked=False,
+            )
+        else:
+            db.upsert_artist(
+                artist_name,
+                sanitize_folder_name(artist_name),
+                saved_count=remaining_count,
+                mark_checked=False,
+            )
     finally:
         db.close()
 
-    zip_path = artist_dir / config.rich_data_zip_name
+    zip_path = item_dir / zip_name
     zip_updated = False
     if zip_path.exists() or config.enable_rich_data_sync:
         _, zip_updated = build_artist_rich_data_zip(
-            artist_dir, config.rich_data_zip_name, allow_empty=zip_path.exists()
+            item_dir, zip_name, allow_empty=zip_path.exists()
         )
 
     logger.info(
         "[%s] User rejected & blocklisted %s (id=%d, phash=%s, remaining=%d, zip_updated=%s)",
-        artist_name,
+        db_key,
         filename,
         block_id,
         phash,
@@ -91,6 +137,7 @@ def reject_artist_image(
     return {
         "ok": True,
         "artist": artist_name,
+        "media_kind": media_kind,
         "filename": filename,
         "blocklist_id": block_id,
         "remaining": remaining_count,
@@ -102,15 +149,17 @@ def _list_all_artists(config: Config) -> list[dict]:
     db = StateDB(config.state_db)
     try:
         db_records = db.list_artists()
+        video_records = db.list_video_items()
     finally:
         db.close()
 
-    by_folder: dict[str, dict] = {}
+    items: dict[tuple[str, str], dict] = {}
     for rec in db_records:
         artist_dir = config.output_dir / rec.folder_name
         files = list_artist_image_files(artist_dir)
-        by_folder[rec.folder_name] = {
+        items[("music", rec.folder_name)] = {
             "name": rec.name,
+            "media_kind": "music",
             "folder": rec.folder_name,
             "count": len(files),
             "has_zip": (artist_dir / config.rich_data_zip_name).is_file(),
@@ -120,26 +169,63 @@ def _list_all_artists(config: Config) -> list[dict]:
         for entry in config.output_dir.iterdir():
             if not entry.is_dir() or entry.name.startswith(".") or entry.name.startswith("_"):
                 continue
-            if entry.name not in by_folder:
+            if ("music", entry.name) not in items:
                 files = list_artist_image_files(entry)
-                by_folder[entry.name] = {
+                items[("music", entry.name)] = {
                     "name": entry.name,
+                    "media_kind": "music",
                     "folder": entry.name,
                     "count": len(files),
                     "has_zip": (entry / config.rich_data_zip_name).is_file(),
                 }
 
-    return sorted(by_folder.values(), key=lambda item: item["name"].lower())
+    for vrec in video_records:
+        item_dir = config.output_dir / vrec.folder_rel
+        files = list_artist_image_files(item_dir)
+        zip_name = config.movie_zip_name if vrec.media_kind == "movie" else config.tv_zip_name
+        display = f"{vrec.title} ({vrec.year})" if vrec.media_kind == "movie" and vrec.year else vrec.title
+        items[(vrec.media_kind, vrec.folder_rel)] = {
+            "name": display,
+            "media_kind": vrec.media_kind,
+            "folder": vrec.folder_rel,
+            "count": len(files),
+            "has_zip": (item_dir / zip_name).is_file(),
+        }
+
+    for kind, subdir, zip_name in (
+        ("movie", config.video_movies_subdir, config.movie_zip_name),
+        ("tv", config.video_tv_subdir, config.tv_zip_name),
+    ):
+        base = config.output_dir / subdir
+        if base.exists() and base.is_dir():
+            for entry in base.iterdir():
+                if not entry.is_dir() or entry.name.startswith("."):
+                    continue
+                folder_rel = f"{subdir}/{entry.name}"
+                if (kind, folder_rel) not in items:
+                    files = list_artist_image_files(entry)
+                    items[(kind, folder_rel)] = {
+                        "name": entry.name,
+                        "media_kind": kind,
+                        "folder": folder_rel,
+                        "count": len(files),
+                        "has_zip": (entry / zip_name).is_file(),
+                    }
+
+    return sorted(items.values(), key=lambda item: (item["media_kind"], item["name"].lower()))
 
 
-def _list_artist_images(config: Config, artist_name: str) -> dict:
-    folder_name = sanitize_folder_name(artist_name)
-    artist_dir = config.output_dir / folder_name
-    files = list_artist_image_files(artist_dir)
+def _list_artist_images(config: Config, artist_name: str, media_kind: str = "music") -> dict:
+    item_dir, folder_rel, zip_name, db_key = _resolve_media_dir(config, artist_name, media_kind)
+    files = list_artist_image_files(item_dir)
 
     db = StateDB(config.state_db)
     try:
-        cand_map = db.get_artist_candidates_by_filename(artist_name)
+        cand_map = (
+            db.get_video_candidates_by_filename(db_key)
+            if media_kind in {"movie", "tv"}
+            else db.get_artist_candidates_by_filename(artist_name)
+        )
     finally:
         db.close()
 
@@ -149,7 +235,7 @@ def _list_artist_images(config: Config, artist_name: str) -> dict:
         images.append(
             {
                 "filename": path.name,
-                "url": f"/media/{folder_name}/{path.name}",
+                "url": f"/media/{folder_rel}/{path.name}",
                 "source": meta.get("source") or _infer_source_from_name(path.name),
                 "width": meta.get("width"),
                 "height": meta.get("height"),
@@ -161,9 +247,10 @@ def _list_artist_images(config: Config, artist_name: str) -> dict:
 
     return {
         "artist": artist_name,
-        "folder": folder_name,
+        "media_kind": media_kind,
+        "folder": folder_rel,
         "count": len(images),
-        "has_zip": (artist_dir / config.rich_data_zip_name).is_file(),
+        "has_zip": (item_dir / zip_name).is_file(),
         "images": images,
     }
 
@@ -257,8 +344,13 @@ _HTML_PAGE = """<!DOCTYPE html>
 <div class="layout">
   <aside>
     <div class="sidebar-controls">
-      <input id="searchBox" type="search" placeholder="Filter artists..." />
-      <div class="filter-row">
+      <div class="filter-row" id="kindRow" style="display:none">
+        <button data-kind="music" class="active">Music</button>
+        <button data-kind="movie">Movies</button>
+        <button data-kind="tv">TV</button>
+      </div>
+      <input id="searchBox" type="search" placeholder="Filter titles / artists..." />
+      <div class="filter-row" id="countRow">
         <button data-filter="all" class="active">All</button>
         <button data-filter="sparse">&lt; 5</button>
         <button data-filter="zero">0</button>
@@ -274,8 +366,10 @@ _HTML_PAGE = """<!DOCTYPE html>
 <div id="lightbox" onclick="this.style.display='none'"><img id="lightboxImg" alt="Preview" /></div>
 <script>
 let allArtists = [];
+let activeKind = "music";
 let activeFilter = "all";
 let selectedArtist = null;
+let selectedKind = "music";
 
 function toast(msg) {
   const el = document.getElementById("toast");
@@ -296,31 +390,37 @@ async function loadArtists() {
 }
 
 function renderSidebar() {
+  const hasVideo = allArtists.some(a => a.media_kind !== "music");
+  document.getElementById("kindRow").style.display = hasVideo ? "flex" : "none";
   const q = document.getElementById("searchBox").value.trim().toLowerCase();
   const ul = document.getElementById("artistList");
   const filtered = allArtists.filter(a => {
+    if ((a.media_kind || "music") !== activeKind) return false;
     if (q && !a.name.toLowerCase().includes(q)) return false;
     if (activeFilter === "sparse") return a.count > 0 && a.count < 5;
     if (activeFilter === "zero") return a.count === 0;
     return true;
   });
   ul.innerHTML = filtered.map(a => `
-    <li class="${a.name === selectedArtist ? "selected" : ""}" data-artist="${esc(a.name)}">
+    <li class="${a.name === selectedArtist && (a.media_kind || "music") === selectedKind ? "selected" : ""}" data-artist="${esc(a.name)}" data-kind="${esc(a.media_kind || "music")}">
       <span>${esc(a.name)}</span>
       <span class="badge ${a.count === 0 ? "zero" : ""}">${a.count}</span>
     </li>
   `).join("");
   ul.querySelectorAll("li").forEach(li => {
-    li.onclick = () => selectArtist(li.dataset.artist);
+    li.onclick = () => selectArtist(li.dataset.artist, li.dataset.kind);
   });
 }
 
-async function selectArtist(name) {
+async function selectArtist(name, kind = "music") {
   selectedArtist = name;
+  selectedKind = kind;
+  activeKind = kind;
+  document.querySelectorAll("#kindRow button").forEach(b => b.classList.toggle("active", b.dataset.kind === kind));
   renderSidebar();
   const pane = document.getElementById("mainPane");
   pane.innerHTML = `<div class="sub">Loading ${esc(name)}...</div>`;
-  const res = await fetch("/api/artists/" + encodeURIComponent(name) + "/images");
+  const res = await fetch("/api/artists/" + encodeURIComponent(name) + "/images?kind=" + encodeURIComponent(kind));
   const data = await res.json();
   if (!data.images.length) {
     pane.innerHTML = `
@@ -349,7 +449,7 @@ async function selectArtist(name) {
             ${img.reason ? `<div class="reason">${esc(img.reason)}</div>` : ""}
             <div class="card-foot">
               <span class="fname" title="${esc(img.filename)}">${esc(img.filename)}</span>
-              <button class="danger reject-btn" data-card="card-${idx}" data-artist="${esc(data.artist)}" data-filename="${esc(img.filename)}">Reject &amp; Block</button>
+              <button class="danger reject-btn" data-card="card-${idx}" data-kind="${esc(data.media_kind || "music")}" data-artist="${esc(data.artist)}" data-filename="${esc(img.filename)}">Reject &amp; Block</button>
             </div>
           </div>
         </div>
@@ -359,7 +459,7 @@ async function selectArtist(name) {
     el.onclick = () => openLightbox(el.dataset.url);
   });
   pane.querySelectorAll(".reject-btn").forEach(btn => {
-    btn.onclick = () => rejectImage(btn.dataset.artist, btn.dataset.filename, btn.dataset.card);
+    btn.onclick = () => rejectImage(btn.dataset.artist, btn.dataset.filename, btn.dataset.card, btn.dataset.kind);
   });
 }
 
@@ -368,13 +468,13 @@ function openLightbox(url) {
   document.getElementById("lightbox").style.display = "flex";
 }
 
-async function rejectImage(artist, filename, cardId) {
+async function rejectImage(artist, filename, cardId, kind = "music") {
   const card = document.getElementById(cardId);
   if (card) card.style.opacity = "0.4";
   const res = await fetch("/api/reject", {
     method: "POST",
     headers: {"Content-Type": "application/json"},
-    body: JSON.stringify({artist, filename}),
+    body: JSON.stringify({artist, filename, media_kind: kind}),
   });
   const data = await res.json();
   if (!res.ok || !data.ok) {
@@ -383,7 +483,7 @@ async function rejectImage(artist, filename, cardId) {
     return;
   }
   if (card) card.remove();
-  const entry = allArtists.find(a => a.name === artist);
+  const entry = allArtists.find(a => a.name === artist && (a.media_kind || "music") === kind);
   if (entry) entry.count = data.remaining;
   renderSidebar();
   toast(`Blocked ${filename}${data.zip_updated ? " & updated Rich Data zip" : ""}`);
@@ -394,12 +494,13 @@ async function jumpNowPlaying() {
   const res = await fetch("/api/now-playing");
   const data = await res.json();
   if (!data.playing || !data.artist) {
-    toast("Nothing playing right now (or set JRIVER_PLAYBACK_URL in .env if playing on Linux client).");
+    toast("Nothing playing right now (or set JRIVER_PLAYBACK_URL in .env if playing on another client).");
     return;
   }
-  const match = allArtists.find(a => a.name.toLowerCase() === data.artist.toLowerCase());
-  toast(`Now Playing: ${data.artist}${data.track ? " — " + data.track : ""}`);
-  selectArtist(match ? match.name : data.artist);
+  const kind = data.media_kind || "music";
+  const match = allArtists.find(a => a.name.toLowerCase() === data.artist.toLowerCase() && (a.media_kind || "music") === kind);
+  toast(`Now Playing: ${data.artist}${data.track && data.track !== data.artist ? " — " + data.track : ""}`);
+  selectArtist(match ? match.name : data.artist, kind);
 }
 
 async function showBlocklist() {
@@ -440,9 +541,17 @@ async function unblock(id) {
 }
 
 document.getElementById("searchBox").addEventListener("input", renderSidebar);
-document.querySelectorAll(".filter-row button").forEach(btn => {
+document.querySelectorAll("#kindRow button").forEach(btn => {
   btn.onclick = () => {
-    document.querySelectorAll(".filter-row button").forEach(b => b.classList.remove("active"));
+    document.querySelectorAll("#kindRow button").forEach(b => b.classList.remove("active"));
+    btn.classList.add("active");
+    activeKind = btn.dataset.kind;
+    renderSidebar();
+  };
+});
+document.querySelectorAll("#countRow button").forEach(btn => {
+  btn.onclick = () => {
+    document.querySelectorAll("#countRow button").forEach(b => b.classList.remove("active"));
     btn.classList.add("active");
     activeFilter = btn.dataset.filter;
     renderSidebar();
@@ -451,7 +560,7 @@ document.querySelectorAll(".filter-row button").forEach(btn => {
 document.getElementById("nowPlayingBtn").onclick = jumpNowPlaying;
 document.getElementById("blocklistTabBtn").onclick = showBlocklist;
 document.getElementById("refreshBtn").onclick = () => {
-  loadArtists().then(() => { if (selectedArtist) selectArtist(selectedArtist); });
+  loadArtists().then(() => { if (selectedArtist) selectArtist(selectedArtist, selectedKind); });
 };
 
 loadArtists();
@@ -515,17 +624,23 @@ def _make_handler(config: Config):
                 if path.startswith("/api/artists/") and path.endswith("/images"):
                     raw_artist = path[len("/api/artists/") : -len("/images")]
                     artist_name = unquote(raw_artist)
-                    self._send_json(_list_artist_images(config, artist_name))
+                    qs = urlparse(self.path).query
+                    kind = "music"
+                    for part in qs.split("&"):
+                        if part.startswith("kind="):
+                            val = unquote(part[5:])
+                            if val in {"music", "movie", "tv"}:
+                                kind = val
+                    self._send_json(_list_artist_images(config, artist_name, media_kind=kind))
                     return
 
                 if path.startswith("/media/"):
                     rel = unquote(path[len("/media/") :])
                     parts = Path(rel).parts
-                    if len(parts) != 2:
+                    if len(parts) not in {2, 3} or any(p in {".", ".."} for p in parts):
                         self.send_error(HTTPStatus.NOT_FOUND)
                         return
-                    folder, filename = parts
-                    target = (config.output_dir / folder / filename).resolve()
+                    target = (config.output_dir / Path(*parts)).resolve()
                     root = config.output_dir.resolve()
                     if root not in target.parents or not target.is_file():
                         self.send_error(HTTPStatus.NOT_FOUND)
@@ -556,13 +671,18 @@ def _make_handler(config: Config):
                 artist = str(body.get("artist") or "").strip()
                 filename = str(body.get("filename") or "").strip()
                 reason = str(body.get("reason") or "user_rejected").strip()
+                media_kind = str(body.get("media_kind") or "music").strip().lower()
+                if media_kind not in {"music", "movie", "tv"}:
+                    media_kind = "music"
                 if not artist or not filename:
                     self._send_json(
                         {"ok": False, "error": "artist and filename are required"},
                         status=HTTPStatus.BAD_REQUEST,
                     )
                     return
-                res = reject_artist_image(config, artist, filename, reason=reason)
+                res = reject_artist_image(
+                    config, artist, filename, reason=reason, media_kind=media_kind
+                )
                 self._send_json(res)
             except FileNotFoundError as exc:
                 self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.NOT_FOUND)

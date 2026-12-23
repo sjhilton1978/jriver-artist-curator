@@ -14,7 +14,8 @@ A locally hosted Docker service that builds and maintains a high-resolution, AI-
 - **Local AI Vision Curation (Ollama):** Vets candidates with a local vision model (e.g. `gemma4:E4B`, `gemma3:4b`, or `qwen2.5vl:7b`) to reject stock watermarks, tour-date flyers, screenshots, and poor crops while keeping clean promotional portraits, studio shots, live concert photos, and tasteful fanart backdrops.
 - **Native JRiver MC 36 Rich Data Sync:** Automatically packages each artist's curated JPEGs into an uncompressed (`ZIP_STORED`) `artist_images.zip`, imports it into JRiver via MCWS (`Library/Import`), and links its integer `Key` to the artist's tracks (`File/SetInfo` on `Rich Data`) without overwriting existing Rich Data (such as album booklets).
 - **Embedded Metadata Tags:** Writes `EXIF:Artist`, `IPTC:By-line`/`Keywords`, and `XMP-dc:Creator` into every saved JPEG via ExifTool.
-- **Built-In Web Review UI & Permanent Blocklist:** Browse curated images from your phone or desktop (`http://<host>:8787`), jump straight to **▶ Now Playing** in JRiver Theater View, and click **Reject & Block** to permanently blocklist both URL and `pHash` (immune even to `--force`), delete the file, and immediately rebuild `artist_images.zip`.
+- **Optional Video Support (Movies, TV Shows & Music Videos):** Discovers Movies, TV Series, and Music Videos via JRiver MCWS; curates textless 1080p/4K backdrops from **TheMovieDB (TMDb)**, **Fanart.tv**, and optional SearXNG; stores them under `_movies/` and `_tv/` (`movie_images.zip` / `series_images.zip`); links Music Videos directly to their artist's existing `artist_images.zip`; and supports Music / Movies / TV tabs in the Web Review UI.
+- **Built-In Web Review UI & Permanent Blocklist:** Browse curated images from your phone or desktop (`http://<host>:8787`), jump straight to **▶ Now Playing** in JRiver Theater View (music, movies, or TV), and click **Reject & Block** to permanently blocklist both URL and `pHash` (immune even to `--force`), delete the file, and immediately rebuild the Rich Data zip.
 
 ---
 
@@ -31,6 +32,7 @@ A locally hosted Docker service that builds and maintains a high-resolution, AI-
 | **Genius** | Free Client Access Token ([api-clients](https://genius.com/api-clients)) | Widescreen artist headers & portraits |
 | **Deezer** | No | Clean `1000×1000` artist portraits (fallback tier for sparse artists) |
 | **Openverse** | Optional free OAuth ([register](https://api.openverse.org/v1/auth_tokens/register/)) | Creative Commons concert photos (Flickr + archives); OAuth raises rate limit from ~5/hr to 100/min |
+| **TheMovieDB (TMDb)** | Free v3 key or v4 Bearer token ([settings](https://www.themoviedb.org/settings/api)) | Optional video mode: textless 1080p/4K movie & TV backdrops and scene stills |
 | **SearXNG** | Self-hosted (`SEARXNG_URL`) | Catch-all fallback; requires `json` under `search.formats` in SearXNG `settings.yml` |
 
 ---
@@ -103,6 +105,31 @@ JRiver Media Center 36 allows Theater View's media slideshow (under **Options �
 
 ---
 
+## Optional Video Support (Movies, TV Shows & Music Videos)
+
+Video curation is opt-in (`ENABLE_VIDEO_CURATION=false` by default) so existing music-only installs remain unaffected.
+
+1. Get a free API key (v3 key or v4 Read Access Token) from [themoviedb.org/settings/api](https://www.themoviedb.org/settings/api).
+2. Enable video curation in `.env`:
+   ```env
+   ENABLE_VIDEO_CURATION=true
+   TMDB_API_KEY=your_tmdb_key_or_bearer_token
+   ENABLE_MOVIES=true
+   ENABLE_TV_SHOWS=true
+   ENABLE_MUSIC_VIDEOS=true
+   TARGET_IMAGES_PER_VIDEO=15
+   ```
+3. Test discovery and sources before running a batch:
+   ```bash
+   docker compose run --rm jriver-artist-curator test-jriver
+   docker compose run --rm jriver-artist-curator test-sources --media movie --title "The Matrix" --year 1999
+   docker compose run --rm jriver-artist-curator run --media movies --limit 5 --dry-run
+   docker compose run --rm jriver-artist-curator run --media video
+   ```
+   - Movies are stored under `_movies/<Title (Year)>/movie_images.zip`, TV series under `_tv/<Series>/series_images.zip` (shared across all episodes), and Music Videos link directly to the matching music artist's `artist_images.zip`.
+
+---
+
 ## Web Review UI & Permanent Blocklist
 
 While `daemon` mode is running (`ENABLE_WEB_UI=true`, default port `8787`), open `http://<docker-host>:8787` in your browser:
@@ -117,13 +144,13 @@ While `daemon` mode is running (`ENABLE_WEB_UI=true`, default port `8787`), open
 | Command | Description |
 | --- | --- |
 | `daemon` | Run scheduled curation passes + Web Review UI continuously |
-| `run [--artist "..."] [--limit N] [--force] [--dry-run] [--missing-only]` | Run a single curation pass |
-| `sync-rich-data [--artist "..."] [--limit N] [--overwrite] [--dry-run]` | Package per-artist folders into `artist_images.zip` and link in JRiver via MCWS |
+| `run [--artist "..."] [--media all\|music\|video\|movies\|tv\|music-videos] [--limit N] [--force] [--dry-run] [--missing-only]` | Run a single curation pass |
+| `sync-rich-data [--artist "..."] [--media ...] [--limit N] [--overwrite] [--dry-run]` | Package folders into Rich Data zips and link in JRiver via MCWS |
 | `web` | Run only the local Web Review UI server |
-| `status` | Print SQLite curation & blocklist statistics |
-| `test-jriver` | Verify JRiver MCWS connectivity and artist discovery |
+| `status` | Print SQLite curation & blocklist statistics (music & video) |
+| `test-jriver` | Verify JRiver MCWS connectivity and artist/video discovery |
 | `test-ollama` | Verify Ollama connectivity and vision model availability |
-| `test-sources --artist "..." [--all]` | Inspect candidate counts and URLs returned per source (no Ollama/disk writes) |
+| `test-sources --artist/--title "..." [--media music\|movie\|tv] [--year YYYY] [--all]` | Inspect candidate counts and URLs returned per source (no Ollama/disk writes) |
 
 ---
 

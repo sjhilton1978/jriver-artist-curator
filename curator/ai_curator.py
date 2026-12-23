@@ -40,6 +40,29 @@ Respond ONLY with valid JSON matching this exact schema:
   "reason": "Clean widescreen promotional portrait with good lighting and no intrusive watermarks."
 }"""
 
+_VIDEO_SYSTEM_PROMPT = """You are a photo curator for a widescreen TV media center backdrop slideshow (JRiver Theater View).
+Evaluate ONLY the visible image pixels to decide whether it is a clean, cinematic backdrop for the given movie or TV series.
+
+ACCEPT (is_relevant=true, has_watermark=false, has_heavy_text=false, quality_score >= 6) for:
+- Clean widescreen cinematic backdrops, scene stills, key art, or official cast/production photographs.
+- Tasteful textless fanart or backdrops with a clean title logo (without cluttered poster text).
+
+REJECT (is_relevant=false OR has_watermark=true OR has_heavy_text=true OR low quality_score) ONLY if the image:
+- Has intrusive stock-agency watermarks (Getty, Alamy, Shutterstock, etc.) or website watermarks.
+- Is a cluttered theatrical poster with cast billing blocks, release dates, review quotes, or DVD/Blu-ray cover scans.
+- Has burned-in subtitles, TV channel logos/news tickers, webpage screenshots, or severe blur/compression.
+
+Do NOT confuse text from the user prompt with text inside the image itself.
+
+Respond ONLY with valid JSON matching this exact schema:
+{
+  "is_relevant": true,
+  "has_watermark": false,
+  "has_heavy_text": false,
+  "quality_score": 8,
+  "reason": "Clean widescreen cinematic backdrop with strong framing and no intrusive text or watermarks."
+}"""
+
 
 @dataclass
 class CurationVerdict:
@@ -116,6 +139,23 @@ class OllamaCurator:
             f"Evaluate this candidate {framing} for the musical artist {artist_name}. "
             "Judge only the visual content of the image and return JSON."
         )
+        return self._call_vision(preview_b64, _SYSTEM_PROMPT, user_prompt)
+
+    def evaluate_video(
+        self, img: Image.Image, title: str, media_kind: str, year: str | None = None
+    ) -> CurationVerdict:
+        preview_b64 = make_vlm_preview_base64(img, max_dim=1024)
+        kind_label = "movie" if media_kind == "movie" else "TV series"
+        label = f"{title} ({year})" if year else title
+        user_prompt = (
+            f"Evaluate this candidate widescreen TV slideshow backdrop for the {kind_label} {label}. "
+            "Judge only the visual content of the image and return JSON."
+        )
+        return self._call_vision(preview_b64, _VIDEO_SYSTEM_PROMPT, user_prompt)
+
+    def _call_vision(
+        self, preview_b64: str, system_prompt: str, user_prompt: str
+    ) -> CurationVerdict:
         payload = {
             "model": self.config.ollama_model,
             "stream": False,
@@ -124,7 +164,7 @@ class OllamaCurator:
             "keep_alive": self.config.ollama_keep_alive,
             "options": {"temperature": 0.1},
             "messages": [
-                {"role": "system", "content": _SYSTEM_PROMPT},
+                {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt, "images": [preview_b64]},
             ],
         }

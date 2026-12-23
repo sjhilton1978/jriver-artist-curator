@@ -187,6 +187,47 @@ class Config:
     web_ui_host: str = field(default_factory=lambda: os.getenv("WEB_UI_HOST", "0.0.0.0"))
     web_ui_port: int = field(default_factory=lambda: _get_int("WEB_UI_PORT", 8787))
 
+    # Optional Video Support (Movies, TV Shows, Music Videos)
+    enable_video_curation: bool = field(
+        default_factory=lambda: _get_bool("ENABLE_VIDEO_CURATION", False)
+    )
+    enable_movies: bool = field(default_factory=lambda: _get_bool("ENABLE_MOVIES", True))
+    enable_tv_shows: bool = field(default_factory=lambda: _get_bool("ENABLE_TV_SHOWS", True))
+    enable_music_videos: bool = field(
+        default_factory=lambda: _get_bool("ENABLE_MUSIC_VIDEOS", True)
+    )
+    tmdb_api_key: str = field(default_factory=lambda: os.getenv("TMDB_API_KEY", ""))
+    target_images_per_video: int = field(
+        default_factory=lambda: _get_int("TARGET_IMAGES_PER_VIDEO", 15)
+    )
+    video_movies_subdir: str = field(
+        default_factory=lambda: os.getenv("VIDEO_MOVIES_SUBDIR", "_movies").strip("/\\")
+    )
+    video_tv_subdir: str = field(
+        default_factory=lambda: os.getenv("VIDEO_TV_SUBDIR", "_tv").strip("/\\")
+    )
+    movie_zip_name: str = field(
+        default_factory=lambda: os.getenv("MOVIE_ZIP_NAME", "movie_images.zip")
+    )
+    tv_zip_name: str = field(
+        default_factory=lambda: os.getenv("TV_ZIP_NAME", "series_images.zip")
+    )
+    jriver_movie_filter: str = field(
+        default_factory=lambda: os.getenv(
+            "JRIVER_MOVIE_FILTER", "[Media Type]=Video [Media Sub Type]=Movie"
+        )
+    )
+    jriver_tv_filter: str = field(
+        default_factory=lambda: os.getenv(
+            "JRIVER_TV_FILTER", "[Media Type]=Video [Media Sub Type]=TV Show"
+        )
+    )
+    jriver_music_video_filter: str = field(
+        default_factory=lambda: os.getenv(
+            "JRIVER_MUSIC_VIDEO_FILTER", "[Media Type]=Video [Media Sub Type]=Music Video"
+        )
+    )
+
     # Scheduling / networking
     recheck_days: int = field(default_factory=lambda: _get_int("RECHECK_DAYS", 30))
     schedule_interval_hours: float = field(

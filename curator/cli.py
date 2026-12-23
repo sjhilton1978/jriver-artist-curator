@@ -19,6 +19,7 @@ from .db import StateDB
 from .jriver import JRiverClient, discover_artists
 from .pipeline import CurationPipeline
 from .sources import CandidateAggregator
+from .video_sources import VideoCandidateAggregator, VideoTarget
 from .web_ui import start_web_ui_background
 
 
@@ -41,6 +42,7 @@ def _cmd_run(args: argparse.Namespace, config: Config) -> int:
             force=args.force,
             dry_run=args.dry_run,
             missing_only=args.missing_only,
+            media=args.media,
         )
         return 0
     finally:
@@ -112,6 +114,7 @@ def _cmd_sync_rich_data(args: argparse.Namespace, config: Config) -> int:
             limit=args.limit,
             overwrite=overwrite,
             dry_run=args.dry_run,
+            media=args.media,
         )
         return 0
     finally:
@@ -136,6 +139,21 @@ def _cmd_test_jriver(_args: argparse.Namespace, config: Config) -> int:
     print(f"Discovered {len(artists)} artists (source={config.artist_source}). Sample:")
     for name in artists[:15]:
         print(f"  - {name}")
+    if config.enable_video_curation and config.artist_source in {"jriver", "both"}:
+        client = JRiverClient(config)
+        if config.enable_movies:
+            movies = client.discover_movies()
+            print(f"Discovered {len(movies)} movies. Sample:")
+            for m in movies[:10]:
+                print(f"  - {m.display_name}")
+        if config.enable_tv_shows:
+            shows = client.discover_tv_series()
+            print(f"Discovered {len(shows)} TV series. Sample:")
+            for s in shows[:10]:
+                print(f"  - {s.title} ({len(s.tracks)} episodes)")
+        if config.enable_music_videos:
+            mv = client.discover_music_videos()
+            print(f"Discovered {len(mv)} music video artist(s).")
     return 0
 
 
@@ -151,26 +169,47 @@ def _cmd_test_ollama(_args: argparse.Namespace, config: Config) -> int:
 
 
 def _cmd_test_sources(args: argparse.Namespace, config: Config) -> int:
-    agg = CandidateAggregator(config)
-    identity, candidates = agg.fetch_for_artist(
-        args.artist,
-        force_keyword_fallbacks=args.all,
-    )
-    counts = Counter(c.source for c in candidates)
-    print(
-        json.dumps(
-            {
-                "artist": identity.name,
-                "mbid": identity.mbid,
-                "wikidata_id": identity.wikidata_id,
-                "discogs_id": identity.discogs_id,
-                "bandcamp_url": identity.bandcamp_url,
-                "total_candidates": len(candidates),
-                "by_source": dict(counts),
-            },
-            indent=2,
+    if args.media in {"movie", "tv"}:
+        vagg = VideoCandidateAggregator(config)
+        target = VideoTarget(media_kind=args.media, title=args.artist, year=args.year)
+        identity, candidates = vagg.fetch_for_video(target, force_keyword_fallbacks=args.all)
+        counts = Counter(c.source for c in candidates)
+        print(
+            json.dumps(
+                {
+                    "media_kind": identity.media_kind,
+                    "title": identity.title,
+                    "year": identity.year,
+                    "tmdb_id": identity.tmdb_id,
+                    "tvdb_id": identity.tvdb_id,
+                    "imdb_id": identity.imdb_id,
+                    "total_candidates": len(candidates),
+                    "by_source": dict(counts),
+                },
+                indent=2,
+            )
         )
-    )
+    else:
+        agg = CandidateAggregator(config)
+        identity, candidates = agg.fetch_for_artist(
+            args.artist,
+            force_keyword_fallbacks=args.all,
+        )
+        counts = Counter(c.source for c in candidates)
+        print(
+            json.dumps(
+                {
+                    "artist": identity.name,
+                    "mbid": identity.mbid,
+                    "wikidata_id": identity.wikidata_id,
+                    "discogs_id": identity.discogs_id,
+                    "bandcamp_url": identity.bandcamp_url,
+                    "total_candidates": len(candidates),
+                    "by_source": dict(counts),
+                },
+                indent=2,
+            )
+        )
     for cand in candidates[:20]:
         tier = "fallback" if cand.is_fallback else "strict"
         dims = f"{cand.width_hint}x{cand.height_hint}" if cand.width_hint and cand.height_hint else "unknown"
@@ -197,7 +236,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument(
         "--missing-only",
         action="store_true",
-        help="Only process artists that currently have 0 images on disk.",
+        help="Only process items that currently have 0 images on disk.",
+    )
+    p_run.add_argument(
+        "--media",
+        choices=["all", "music", "video", "movies", "tv", "music-videos"],
+        default="all",
+        help="Select media types to curate (default: all; video runs under 'all' when ENABLE_VIDEO_CURATION=true).",
     )
     p_run.set_defaults(func=_cmd_run)
 
@@ -224,6 +269,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Show what would be synced without creating zips or modifying JRiver.",
     )
+    p_rd.add_argument(
+        "--media",
+        choices=["all", "music", "video", "movies", "tv", "music-videos"],
+        default="all",
+        help="Select media types to sync Rich Data for.",
+    )
     p_rd.set_defaults(func=_cmd_sync_rich_data)
 
     p_status = sub.add_parser("status", help="Show SQLite curation statistics.")
@@ -237,13 +288,20 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_src = sub.add_parser(
         "test-sources",
-        help="Inspect image candidates found per source for a single artist (no Ollama/disk writes).",
+        help="Inspect image candidates found per source for a single artist, movie, or TV show.",
     )
-    p_src.add_argument("--artist", required=True, help="Artist name to query across sources.")
+    p_src.add_argument("--artist", "--title", dest="artist", required=True, help="Artist, movie, or TV series name.")
+    p_src.add_argument(
+        "--media",
+        choices=["music", "movie", "tv"],
+        default="music",
+        help="Media type to query (default: music).",
+    )
+    p_src.add_argument("--year", default=None, help="Optional release year for movie lookups.")
     p_src.add_argument(
         "--all",
         action="store_true",
-        help="Force Openverse & SearXNG keyword fallbacks even if structured sources returned plenty.",
+        help="Force keyword fallbacks (Openverse / SearXNG) even if structured sources returned plenty.",
     )
     p_src.set_defaults(func=_cmd_test_sources)
 
