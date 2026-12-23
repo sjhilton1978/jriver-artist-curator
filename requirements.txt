@@ -2,4 +2,5 @@ requests>=2.32.0
 Pillow>=10.4.0
 ImageHash>=4.3.1
 python-dotenv>=1.0.1
+PyJWT[crypto]>=2.9.0
 pytest>=8.3.0

@@ -32,6 +32,7 @@ from curator.sources import (
     SearXNGClient,
 )
 from curator.video_sources import VideoIdentity, VideoTarget
+from curator.web_auth import AuthManager, sanitize_next_path, verify_password
 from curator.web_ui import reject_artist_image
 
 
@@ -476,4 +477,94 @@ def test_video_curation_and_reject_blocklist(tmp_path: Path) -> None:
         assert res["zip_updated"] is True
     finally:
         pipeline.close()
+
+
+def test_web_auth_password_and_next_path() -> None:
+    import hashlib
+
+    assert verify_password("secret", "secret") is True
+    assert verify_password("wrong", "secret") is False
+    assert verify_password("secret", "") is False
+
+    salt = "testsalt123"
+    digest = hashlib.pbkdf2_hmac("sha256", b"s3cr3t!", salt.encode("utf-8"), 10000).hex()
+    hashed = f"pbkdf2_sha256$10000${salt}${digest}"
+    assert verify_password("s3cr3t!", hashed) is True
+    assert verify_password("nope", hashed) is False
+    assert verify_password("s3cr3t!", "pbkdf2_sha256$bad$salt$hex") is False
+
+    assert sanitize_next_path("/") == "/"
+    assert sanitize_next_path("/artists?tab=movies") == "/artists?tab=movies"
+    assert sanitize_next_path("//evil.example/phish") == "/"
+    assert sanitize_next_path("https://evil.example/") == "/"
+    assert sanitize_next_path("/\\evil.example") == "/"
+    assert sanitize_next_path(None) == "/"
+
+
+def test_web_auth_manager_modes_sessions_and_oidc_allowlists() -> None:
+    # Disabled by default when unconfigured
+    mgr_off = AuthManager(Config())
+    assert mgr_off.enabled is False
+    assert mgr_off.describe_mode() == "disabled"
+
+    # Explicit none disables auth even if credentials exist
+    mgr_none = AuthManager(
+        Config(
+            web_ui_auth_mode="none",
+            web_ui_username="admin",
+            web_ui_password="pw",
+            oidc_issuer_url="https://idp.example.com",
+            oidc_client_id="cid",
+        )
+    )
+    assert mgr_none.enabled is False
+
+    # Both local + OIDC enabled via auto
+    mgr = AuthManager(
+        Config(
+            web_ui_auth_mode="auto",
+            web_ui_username="admin",
+            web_ui_password="pw",
+            web_ui_session_secret="unit-test-secret",
+            oidc_issuer_url="https://idp.example.com",
+            oidc_client_id="cid",
+            oidc_provider_name="Authentik",
+            oidc_allowed_emails=["alice@example.com"],
+            oidc_allowed_groups=["media-admins"],
+        )
+    )
+    assert mgr.enabled is True
+    assert mgr.describe_mode() == "local+oidc"
+
+    # Local authentication + signed session cookie roundtrip
+    assert mgr.authenticate_local("admin", "wrong") is None
+    sess = mgr.authenticate_local("admin", "pw")
+    assert sess is not None and sess.user == "admin" and sess.method == "local"
+
+    token = mgr.create_session_token(sess.user, sess.method)
+    verified = mgr.verify_session_token(token)
+    assert verified is not None and verified.user == "admin" and verified.method == "local"
+    assert mgr.verify_session_token(token + "tamper") is None
+
+    cookie_sess = mgr.get_session_from_cookie_header(f"other=1; curator_session={token}")
+    assert cookie_sess is not None and cookie_sess.user == "admin"
+
+    # OIDC allowlist checks
+    mgr._check_oidc_authorization({"email": "Alice@Example.com", "groups": ["users", "media-admins"]})
+    try:
+        mgr._check_oidc_authorization({"email": "bob@example.com", "groups": ["media-admins"]})
+        assert False, "Expected PermissionError for disallowed email"
+    except PermissionError:
+        pass
+    try:
+        mgr._check_oidc_authorization({"email": "alice@example.com", "groups": ["guests"]})
+        assert False, "Expected PermissionError for disallowed group"
+    except PermissionError:
+        pass
+
+    # Login page renders both OIDC button and local form
+    page = mgr.render_login_page(next_path="/")
+    assert "Sign in with Authentik" in page
+    assert 'action="/login"' in page
+    assert 'class="divider"' in page
 

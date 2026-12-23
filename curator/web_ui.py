@@ -11,7 +11,7 @@ from functools import lru_cache
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import unquote, urlparse
+from urllib.parse import parse_qs, unquote, urlencode, urlparse
 
 from PIL import Image, ImageDraw
 
@@ -24,6 +24,7 @@ from .image_ops import (
     sanitize_folder_name,
 )
 from .jriver import JRiverClient
+from .web_auth import AuthManager, SessionInfo, sanitize_next_path
 
 logger = logging.getLogger(__name__)
 
@@ -424,6 +425,8 @@ _HTML_PAGE = """<!DOCTYPE html>
     <button id="nowPlayingBtn" class="primary">▶ Now Playing</button>
     <button id="blocklistTabBtn">Blocklist</button>
     <button id="refreshBtn">↻ Refresh</button>
+    <span id="userBadge" class="sub" style="display:none"></span>
+    <a id="logoutBtn" href="/logout" style="display:none;text-decoration:none"><button type="button">Sign out</button></a>
   </div>
 </header>
 <div class="layout">
@@ -468,8 +471,31 @@ function esc(s) {
   return String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;","\\"":"&quot;","'":"&#39;"}[c]));
 }
 
+async function apiFetch(url, opts) {
+  const res = await fetch(url, opts);
+  if (res.status === 401) {
+    window.location.href = "/login?next=" + encodeURIComponent(window.location.pathname);
+    throw new Error("Authentication required");
+  }
+  return res;
+}
+
+async function loadAuthInfo() {
+  try {
+    const res = await fetch("/api/auth/me");
+    if (!res.ok) return;
+    const info = await res.json();
+    if (info.auth_enabled && info.user) {
+      const badge = document.getElementById("userBadge");
+      badge.textContent = info.user;
+      badge.style.display = "inline";
+      document.getElementById("logoutBtn").style.display = "inline-block";
+    }
+  } catch (_e) {}
+}
+
 async function loadArtists() {
-  const res = await fetch("/api/artists");
+  const res = await apiFetch("/api/artists");
   allArtists = await res.json();
   renderSidebar();
 }
@@ -505,7 +531,7 @@ async function selectArtist(name, kind = "music") {
   renderSidebar();
   const pane = document.getElementById("mainPane");
   pane.innerHTML = `<div class="sub">Loading ${esc(name)}...</div>`;
-  const res = await fetch("/api/artists/" + encodeURIComponent(name) + "/images?kind=" + encodeURIComponent(kind));
+  const res = await apiFetch("/api/artists/" + encodeURIComponent(name) + "/images?kind=" + encodeURIComponent(kind));
   const data = await res.json();
   if (!data.images.length) {
     pane.innerHTML = `
@@ -556,7 +582,7 @@ function openLightbox(url) {
 async function rejectImage(artist, filename, cardId, kind = "music") {
   const card = document.getElementById(cardId);
   if (card) card.style.opacity = "0.4";
-  const res = await fetch("/api/reject", {
+  const res = await apiFetch("/api/reject", {
     method: "POST",
     headers: {"Content-Type": "application/json"},
     body: JSON.stringify({artist, filename, media_kind: kind}),
@@ -576,7 +602,7 @@ async function rejectImage(artist, filename, cardId, kind = "music") {
 
 async function jumpNowPlaying() {
   toast("Checking JRiver Now Playing...");
-  const res = await fetch("/api/now-playing");
+  const res = await apiFetch("/api/now-playing");
   const data = await res.json();
   if (!data.playing || !data.artist) {
     toast("Nothing playing right now (or set JRIVER_PLAYBACK_URL in .env if playing on another client).");
@@ -591,7 +617,7 @@ async function jumpNowPlaying() {
 async function showBlocklist() {
   selectedArtist = null;
   renderSidebar();
-  const res = await fetch("/api/blocklist");
+  const res = await apiFetch("/api/blocklist");
   const rows = await res.json();
   const pane = document.getElementById("mainPane");
   if (!rows.length) {
@@ -617,7 +643,7 @@ async function showBlocklist() {
 }
 
 async function unblock(id) {
-  const res = await fetch("/api/blocklist/" + id, {method: "DELETE"});
+  const res = await apiFetch("/api/blocklist/" + id, {method: "DELETE"});
   if (res.ok) {
     const tr = document.getElementById("blk-" + id);
     if (tr) tr.remove();
@@ -648,6 +674,7 @@ document.getElementById("refreshBtn").onclick = () => {
   loadArtists().then(() => { if (selectedArtist) selectArtist(selectedArtist, selectedKind); });
 };
 
+loadAuthInfo();
 loadArtists();
 </script>
 </body>
@@ -655,12 +682,29 @@ loadArtists();
 """
 
 
-def _make_handler(config: Config):
+def _make_handler(config: Config, auth: AuthManager):
     jriver = JRiverClient(config)
 
     class ReviewHandler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: object) -> None:
             logger.debug("web_ui %s - %s", self.address_string(), format % args)
+
+        def _is_https(self) -> bool:
+            proto = (self.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower()
+            if proto == "https":
+                return True
+            return config.oidc_redirect_uri.strip().lower().startswith("https://")
+
+        def _current_session(self) -> SessionInfo | None:
+            return auth.get_session_from_cookie_header(self.headers.get("Cookie"))
+
+        def _send_redirect(self, location: str, *, set_cookie: str | None = None) -> None:
+            self.send_response(HTTPStatus.FOUND)
+            self.send_header("Location", location)
+            self.send_header("Cache-Control", "no-store")
+            if set_cookie:
+                self.send_header("Set-Cookie", set_cookie)
+            self.end_headers()
 
         def _send_json(self, payload: object, status: int = HTTPStatus.OK) -> None:
             raw = json.dumps(payload).encode("utf-8")
@@ -671,11 +715,12 @@ def _make_handler(config: Config):
             self.end_headers()
             self.wfile.write(raw)
 
-        def _send_html(self, html_text: str) -> None:
+        def _send_html(self, html_text: str, status: int = HTTPStatus.OK) -> None:
             raw = html_text.encode("utf-8")
-            self.send_response(HTTPStatus.OK)
+            self.send_response(status)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
             self.end_headers()
             self.wfile.write(raw)
 
@@ -689,13 +734,28 @@ def _make_handler(config: Config):
             self.end_headers()
             self.wfile.write(raw)
 
-        def do_GET(self) -> None:  # noqa: N802
-            path = urlparse(self.path).path
-            try:
-                if path == "/" or path == "/index.html":
-                    self._send_html(_HTML_PAGE)
-                    return
+        def _require_auth(self, *, is_api: bool) -> SessionInfo | None:
+            if not auth.enabled:
+                return SessionInfo(user="", method="none", exp=0)
+            session = self._current_session()
+            if session is not None:
+                return session
+            if is_api:
+                self._send_json(
+                    {"ok": False, "error": "Authentication required"},
+                    status=HTTPStatus.UNAUTHORIZED,
+                )
+            else:
+                next_q = urlencode({"next": sanitize_next_path(self.path)})
+                self._send_redirect(f"/login?{next_q}")
+            return None
 
+        def do_GET(self) -> None:  # noqa: N802
+            parsed = urlparse(self.path)
+            path = parsed.path
+            params = parse_qs(parsed.query)
+            try:
+                # Always-public icons
                 if path == "/favicon.svg":
                     self._send_bytes(_FAVICON_SVG.encode("utf-8"), "image/svg+xml; charset=utf-8")
                     return
@@ -710,6 +770,107 @@ def _make_handler(config: Config):
 
                 if path == "/apple-touch-icon.png":
                     self._send_bytes(_favicon_png_bytes(180), "image/png")
+                    return
+
+                # Auth routes
+                if path == "/login":
+                    if not auth.enabled or self._current_session() is not None:
+                        self._send_redirect(sanitize_next_path((params.get("next") or ["/"])[0]))
+                        return
+                    next_path = sanitize_next_path((params.get("next") or ["/"])[0])
+                    err = (params.get("error") or [""])[0]
+                    self._send_html(auth.render_login_page(error=err, next_path=next_path))
+                    return
+
+                if path == "/auth/oidc/login":
+                    if not auth.oidc_enabled:
+                        self._send_redirect("/login")
+                        return
+                    next_path = sanitize_next_path((params.get("next") or ["/"])[0])
+                    redirect_uri = auth.resolve_redirect_uri(
+                        self.headers.get("Host", ""), is_https=self._is_https()
+                    )
+                    try:
+                        auth_url = auth.start_oidc_login(redirect_uri, next_path=next_path)
+                        self._send_redirect(auth_url)
+                    except Exception as exc:
+                        logger.warning("OIDC login initiation failed: %s", exc)
+                        self._send_html(
+                            auth.render_login_page(
+                                error=f"OIDC sign-in failed to start: {exc}",
+                                next_path=next_path,
+                            ),
+                            status=HTTPStatus.BAD_GATEWAY,
+                        )
+                    return
+
+                if path == "/auth/callback":
+                    if not auth.oidc_enabled:
+                        self._send_redirect("/login")
+                        return
+                    oidc_err = (params.get("error_description") or params.get("error") or [""])[0]
+                    if oidc_err:
+                        self._send_html(
+                            auth.render_login_page(error=f"OIDC error: {oidc_err}"),
+                            status=HTTPStatus.UNAUTHORIZED,
+                        )
+                        return
+                    code = (params.get("code") or [""])[0]
+                    state = (params.get("state") or [""])[0]
+                    if not code or not state:
+                        self._send_html(
+                            auth.render_login_page(error="Missing OIDC code or state parameter."),
+                            status=HTTPStatus.BAD_REQUEST,
+                        )
+                        return
+                    redirect_uri = auth.resolve_redirect_uri(
+                        self.headers.get("Host", ""), is_https=self._is_https()
+                    )
+                    try:
+                        session, next_path = auth.complete_oidc_callback(code, state, redirect_uri)
+                        token = auth.create_session_token(session.user, session.method)
+                        cookie = auth.build_set_cookie_header(token, secure=self._is_https())
+                        logger.info("Web UI OIDC login succeeded for '%s'", session.user)
+                        self._send_redirect(next_path, set_cookie=cookie)
+                    except PermissionError as exc:
+                        logger.warning("Web UI OIDC login denied: %s", exc)
+                        self._send_html(
+                            auth.render_login_page(error=str(exc)),
+                            status=HTTPStatus.FORBIDDEN,
+                        )
+                    except Exception as exc:
+                        logger.warning("Web UI OIDC callback failed: %s", exc)
+                        self._send_html(
+                            auth.render_login_page(error=f"OIDC authentication failed: {exc}"),
+                            status=HTTPStatus.UNAUTHORIZED,
+                        )
+                    return
+
+                if path == "/logout":
+                    clear_cookie = auth.build_clear_cookie_header(secure=self._is_https())
+                    self._send_redirect("/login" if auth.enabled else "/", set_cookie=clear_cookie)
+                    return
+
+                # Protected main page
+                if path == "/" or path == "/index.html":
+                    if self._require_auth(is_api=False) is None:
+                        return
+                    self._send_html(_HTML_PAGE)
+                    return
+
+                # Protected API & media routes
+                session = self._require_auth(is_api=True)
+                if session is None:
+                    return
+
+                if path == "/api/auth/me":
+                    self._send_json(
+                        {
+                            "auth_enabled": auth.enabled,
+                            "user": session.user,
+                            "method": session.method,
+                        }
+                    )
                     return
 
                 if path == "/api/artists":
@@ -735,13 +896,9 @@ def _make_handler(config: Config):
                 if path.startswith("/api/artists/") and path.endswith("/images"):
                     raw_artist = path[len("/api/artists/") : -len("/images")]
                     artist_name = unquote(raw_artist)
-                    qs = urlparse(self.path).query
-                    kind = "music"
-                    for part in qs.split("&"):
-                        if part.startswith("kind="):
-                            val = unquote(part[5:])
-                            if val in {"music", "movie", "tv"}:
-                                kind = val
+                    kind = (params.get("kind") or ["music"])[0]
+                    if kind not in {"music", "movie", "tv"}:
+                        kind = "music"
                     self._send_json(_list_artist_images(config, artist_name, media_kind=kind))
                     return
 
@@ -773,6 +930,41 @@ def _make_handler(config: Config):
 
         def do_POST(self) -> None:  # noqa: N802
             path = urlparse(self.path).path
+            if path == "/login":
+                if not auth.local_enabled:
+                    self._send_redirect("/login")
+                    return
+                length = int(self.headers.get("Content-Length", "0"))
+                raw_body = self.rfile.read(length).decode("utf-8", errors="replace") if length else ""
+                form = parse_qs(raw_body)
+                username = (form.get("username") or [""])[0]
+                password = (form.get("password") or [""])[0]
+                next_path = sanitize_next_path((form.get("next") or ["/"])[0])
+                session = auth.authenticate_local(username, password)
+                if session is None:
+                    logger.warning("Web UI failed local login attempt for username='%s'", username)
+                    self._send_html(
+                        auth.render_login_page(
+                            error="Invalid username or password.",
+                            next_path=next_path,
+                        ),
+                        status=HTTPStatus.UNAUTHORIZED,
+                    )
+                    return
+                token = auth.create_session_token(session.user, session.method)
+                cookie = auth.build_set_cookie_header(token, secure=self._is_https())
+                logger.info("Web UI local login succeeded for '%s'", session.user)
+                self._send_redirect(next_path, set_cookie=cookie)
+                return
+
+            if path == "/logout":
+                clear_cookie = auth.build_clear_cookie_header(secure=self._is_https())
+                self._send_redirect("/login" if auth.enabled else "/", set_cookie=clear_cookie)
+                return
+
+            if self._require_auth(is_api=True) is None:
+                return
+
             if path != "/api/reject":
                 self.send_error(HTTPStatus.NOT_FOUND)
                 return
@@ -806,6 +998,8 @@ def _make_handler(config: Config):
                 )
 
         def do_DELETE(self) -> None:  # noqa: N802
+            if self._require_auth(is_api=True) is None:
+                return
             path = urlparse(self.path).path
             if not path.startswith("/api/blocklist/"):
                 self.send_error(HTTPStatus.NOT_FOUND)
@@ -826,10 +1020,16 @@ def _make_handler(config: Config):
 
 def start_web_ui_background(config: Config) -> ThreadingHTTPServer:
     """Start the Web Review UI server in a background daemon thread."""
-    server = ThreadingHTTPServer((config.web_ui_host, config.web_ui_port), _make_handler(config))
+    auth = AuthManager(config)
+    server = ThreadingHTTPServer(
+        (config.web_ui_host, config.web_ui_port), _make_handler(config, auth)
+    )
     thread = threading.Thread(target=server.serve_forever, name="web-ui", daemon=True)
     thread.start()
     logger.info(
-        "Web Review UI listening on http://%s:%d", config.web_ui_host, config.web_ui_port
+        "Web Review UI listening on http://%s:%d (auth=%s)",
+        config.web_ui_host,
+        config.web_ui_port,
+        auth.describe_mode(),
     )
     return server

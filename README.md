@@ -15,7 +15,7 @@ A locally hosted Docker service that builds and maintains a high-resolution, AI-
 - **Native JRiver MC 36 Rich Data Sync:** Automatically packages each artist's curated JPEGs into an uncompressed (`ZIP_STORED`) `artist_images.zip`, imports it into JRiver via MCWS (`Library/Import`), and links its integer `Key` to the artist's tracks (`File/SetInfo` on `Rich Data`) without overwriting existing Rich Data (such as album booklets).
 - **Embedded Metadata Tags:** Writes `EXIF:Artist`, `IPTC:By-line`/`Keywords`, and `XMP-dc:Creator` into every saved JPEG via ExifTool.
 - **Optional Video Support (Movies, TV Shows & Music Videos):** Discovers Movies, TV Series, and Music Videos via JRiver MCWS; curates textless 1080p/4K backdrops from **TheMovieDB (TMDb)**, **Fanart.tv**, and optional SearXNG; stores them under `_movies/` and `_tv/` (`movie_images.zip` / `series_images.zip`); links Music Videos directly to their artist's existing `artist_images.zip`; and supports Music / Movies / TV tabs in the Web Review UI.
-- **Built-In Web Review UI & Permanent Blocklist:** Browse curated images from your phone or desktop (`http://<host>:8787`), jump straight to **▶ Now Playing** in JRiver Theater View (music, movies, or TV), and click **Reject & Block** to permanently blocklist both URL and `pHash` (immune even to `--force`), delete the file, and immediately rebuild the Rich Data zip.
+- **Built-In Web Review UI & Permanent Blocklist:** Browse curated images from your phone or desktop (`http://<host>:8787`), jump straight to **▶ Now Playing** in JRiver Theater View (music, movies, or TV), click **Reject & Block** to permanently blocklist both URL and `pHash` (immune even to `--force`), delete the file, and immediately rebuild the Rich Data zip. Supports optional built-in **OIDC (SSO)** and/or **local username/password** authentication.
 
 ---
 
@@ -136,6 +136,38 @@ While `daemon` mode is running (`ENABLE_WEB_UI=true`, default port `8787`), open
 - **▶ Now Playing:** Queries JRiver MCWS (`JRIVER_PLAYBACK_URL`, falling back to `JRIVER_URL`) and jumps straight to the artist currently playing in Theater View. *(If playback runs on a separate Library Client with MCWS enabled, set `JRIVER_PLAYBACK_URL=http://<client-ip>:52199` in `.env`.)*
 - **Reject & Block:** Permanently adds the image's URL and perceptual `pHash` to SQLite's `blocklist` table (never re-downloaded, even under `--force`), deletes the `.jpg`, and rebuilds `artist_images.zip` immediately in-place.
 - **Blocklist tab:** View or unblock previously rejected entries.
+
+### Optional Web UI Authentication (OIDC & Local Login)
+
+Authentication is **disabled by default** when unconfigured, so existing LAN-only installs work without any changes. When configured, all UI pages, `/api/*`, and `/media/*` routes require a valid signed `HttpOnly` session cookie (only `/favicon.*` and `/apple-touch-icon.png` remain public so browser bookmarks display the icon).
+
+Set `WEB_UI_AUTH_MODE` to `auto` (default — enables whichever method is configured), `local`, `oidc`, `both`, or `none`:
+
+- **Local username & password:**
+  ```env
+  WEB_UI_USERNAME=admin
+  WEB_UI_PASSWORD=your-password-or-pbkdf2-hash
+  WEB_UI_SESSION_SECRET=replace-with-a-random-32-byte-hex-string
+  WEB_UI_SESSION_HOURS=168
+  ```
+  To avoid storing a plaintext password in `.env`, generate a `pbkdf2_sha256` hash:
+  ```bash
+  python3 -c 'import hashlib, secrets; salt=secrets.token_hex(16); pw="changeme"; print(f"pbkdf2_sha256$600000${salt}${hashlib.pbkdf2_hmac(\"sha256\", pw.encode(), salt.encode(), 600000).hex()}")'
+  ```
+- **OIDC (Authentik, Authelia, Pocket ID, Keycloak, etc. — Authorization Code + PKCE):**
+  Register a redirect/callback URI of `https://<your-domain>/auth/callback` in your identity provider, then configure:
+  ```env
+  OIDC_ISSUER_URL=https://auth.example.com/application/o/curator/
+  OIDC_CLIENT_ID=your-client-id
+  OIDC_CLIENT_SECRET=your-client-secret
+  OIDC_REDIRECT_URI=https://curator.example.com/auth/callback
+  OIDC_SCOPES=openid profile email
+  OIDC_PROVIDER_NAME=SSO
+  # Optional comma-separated allowlists (leave empty to allow any authenticated user):
+  OIDC_ALLOWED_EMAILS=
+  OIDC_ALLOWED_GROUPS=
+  ```
+  If both local credentials and OIDC settings are present (with `WEB_UI_AUTH_MODE=auto` or `both`), `/login` offers both an SSO button and a local login fallback form. Behind a reverse proxy, ensure `X-Forwarded-Proto` is forwarded so cookies are marked `Secure` over HTTPS.
 
 ---
 

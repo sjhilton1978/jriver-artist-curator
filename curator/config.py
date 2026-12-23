@@ -187,6 +187,37 @@ class Config:
     web_ui_host: str = field(default_factory=lambda: os.getenv("WEB_UI_HOST", "0.0.0.0"))
     web_ui_port: int = field(default_factory=lambda: _get_int("WEB_UI_PORT", 8787))
 
+    # Optional Web UI Authentication ("auto", "none", "local", "oidc", or "both")
+    web_ui_auth_mode: str = field(
+        default_factory=lambda: os.getenv("WEB_UI_AUTH_MODE", "auto").strip().lower()
+    )
+    web_ui_username: str = field(default_factory=lambda: os.getenv("WEB_UI_USERNAME", ""))
+    web_ui_password: str = field(default_factory=lambda: os.getenv("WEB_UI_PASSWORD", ""))
+    web_ui_session_secret: str = field(
+        default_factory=lambda: os.getenv("WEB_UI_SESSION_SECRET", "")
+    )
+    web_ui_session_hours: int = field(
+        default_factory=lambda: _get_int("WEB_UI_SESSION_HOURS", 168)
+    )
+    oidc_issuer_url: str = field(
+        default_factory=lambda: os.getenv("OIDC_ISSUER_URL", "").rstrip("/")
+    )
+    oidc_client_id: str = field(default_factory=lambda: os.getenv("OIDC_CLIENT_ID", ""))
+    oidc_client_secret: str = field(default_factory=lambda: os.getenv("OIDC_CLIENT_SECRET", ""))
+    oidc_redirect_uri: str = field(default_factory=lambda: os.getenv("OIDC_REDIRECT_URI", ""))
+    oidc_scopes: str = field(
+        default_factory=lambda: os.getenv("OIDC_SCOPES", "openid profile email")
+    )
+    oidc_provider_name: str = field(
+        default_factory=lambda: os.getenv("OIDC_PROVIDER_NAME", "SSO")
+    )
+    oidc_allowed_emails: list[str] = field(
+        default_factory=lambda: _get_list("OIDC_ALLOWED_EMAILS", [])
+    )
+    oidc_allowed_groups: list[str] = field(
+        default_factory=lambda: _get_list("OIDC_ALLOWED_GROUPS", [])
+    )
+
     # Optional Video Support (Movies, TV Shows, Music Videos)
     enable_video_curation: bool = field(
         default_factory=lambda: _get_bool("ENABLE_VIDEO_CURATION", False)
