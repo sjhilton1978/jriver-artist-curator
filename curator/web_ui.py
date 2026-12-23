@@ -342,12 +342,12 @@ _HTML_PAGE = """<!DOCTYPE html>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <meta name="theme-color" content="#0f1117" />
-<meta name="apple-mobile-web-app-title" content="JRiver Curator" />
+<meta name="apple-mobile-web-app-title" content="JRiver Backdrops" />
 <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
 <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png" />
 <link rel="shortcut icon" href="/favicon.ico" />
 <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
-<title>JRiver Media Curator</title>
+<title>JRiver Backdrop Curator</title>
 <style>
   :root {
     --bg: #0f1117; --panel: #171a22; --card: #1d212c; --border: #2a3040;
@@ -362,6 +362,8 @@ _HTML_PAGE = """<!DOCTYPE html>
   header h1 { margin: 0; font-size: 16px; font-weight: 600; letter-spacing: 0.2px;
               display: flex; align-items: center; gap: 8px; }
   header h1 img { width: 22px; height: 22px; border-radius: 5px; display: block; }
+  header .tagline { font-size: 12px; font-weight: 400; color: var(--muted); }
+  @media (max-width: 600px) { header .tagline { display: none; } }
   .top-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
   button { background: var(--card); color: var(--text); border: 1px solid var(--border);
            border-radius: 8px; padding: 7px 12px; font-size: 13px; cursor: pointer; font-weight: 500; }
@@ -417,7 +419,7 @@ _HTML_PAGE = """<!DOCTYPE html>
 </head>
 <body>
 <header>
-  <h1><img src="/favicon.svg" alt="" />JRiver Media Curator</h1>
+  <h1><img src="/favicon.svg" alt="" />JRiver Backdrop Curator <span class="tagline">· Theater View Slideshow Reviewer</span></h1>
   <div class="top-actions">
     <button id="nowPlayingBtn" class="primary">▶ Now Playing</button>
     <button id="blocklistTabBtn">Blocklist</button>
