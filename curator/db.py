@@ -126,6 +126,12 @@ class StateDB:
 
             CREATE INDEX IF NOT EXISTS idx_video_candidates_item ON video_candidates(item_key);
             CREATE INDEX IF NOT EXISTS idx_video_candidates_status ON video_candidates(status);
+
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
             """
         )
         self.conn.commit()
@@ -607,3 +613,39 @@ class StateDB:
             )
             for r in rows
         ]
+
+    # --- Runtime Web UI Settings Overrides ---
+
+    def get_settings(self) -> dict[str, str]:
+        rows = self.conn.execute("SELECT key, value FROM settings").fetchall()
+        return {str(r["key"]): str(r["value"]) for r in rows}
+
+    def set_settings(self, updates: dict[str, str | None]) -> None:
+        now = _utc_now()
+        for key, value in updates.items():
+            if value is None:
+                self.conn.execute("DELETE FROM settings WHERE key = ?", (key,))
+            else:
+                self.conn.execute(
+                    """
+                    INSERT INTO settings (key, value, updated_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(key) DO UPDATE SET
+                        value = excluded.value,
+                        updated_at = excluded.updated_at
+                    """,
+                    (key, value, now),
+                )
+        self.conn.commit()
+
+    def clear_settings(self, keys: list[str] | None = None) -> int:
+        if keys is None:
+            cur = self.conn.execute("DELETE FROM settings")
+        else:
+            deleted = 0
+            for k in keys:
+                deleted += self.conn.execute("DELETE FROM settings WHERE key = ?", (k,)).rowcount
+            self.conn.commit()
+            return deleted
+        self.conn.commit()
+        return cur.rowcount

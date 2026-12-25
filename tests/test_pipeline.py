@@ -8,7 +8,13 @@ from unittest.mock import MagicMock, patch
 
 from PIL import Image, ImageDraw
 
-from curator.ai_curator import CurationVerdict, parse_verdict_json
+from curator.ai_curator import (
+    _SYSTEM_PROMPT,
+    _VIDEO_SYSTEM_PROMPT,
+    CurationVerdict,
+    build_system_prompt,
+    parse_verdict_json,
+)
 from curator.config import Config
 from curator.db import StateDB
 from curator.image_ops import (
@@ -24,7 +30,14 @@ from curator.jriver import (
     parse_mcws_mpl_items,
     parse_mcws_values_xml,
 )
-from curator.pipeline import CurationPipeline
+from curator.jobs import JobManager
+from curator.pipeline import CurationPipeline, RunStats
+from curator.settings_store import (
+    get_settings_payload,
+    load_effective_config,
+    reset_settings_overrides,
+    save_settings_overrides,
+)
 from curator.sources import (
     ArtistIdentity,
     BandcampClient,
@@ -567,4 +580,155 @@ def test_web_auth_manager_modes_sessions_and_oidc_allowlists() -> None:
     assert "Sign in with Authentik" in page
     assert 'action="/login"' in page
     assert 'class="divider"' in page
+
+
+def test_build_system_prompt_extra_rules() -> None:
+    assert build_system_prompt(_SYSTEM_PROMPT, "") == _SYSTEM_PROMPT
+    assert build_system_prompt(_SYSTEM_PROMPT, "   ") == _SYSTEM_PROMPT
+
+    music_prompt = build_system_prompt(_SYSTEM_PROMPT, "Reject black-and-white photos.")
+    assert "Reject black-and-white photos." in music_prompt
+    assert music_prompt.index("Reject black-and-white photos.") < music_prompt.index(
+        "Respond ONLY with valid JSON matching this exact schema:"
+    )
+
+    video_prompt = build_system_prompt(_VIDEO_SYSTEM_PROMPT, "No title logos.")
+    assert "No title logos." in video_prompt
+    assert video_prompt.index("No title logos.") < video_prompt.index(
+        "Respond ONLY with valid JSON matching this exact schema:"
+    )
+
+
+def test_video_only_mode_disables_music(tmp_path: Path) -> None:
+    cfg = Config(
+        output_dir=tmp_path / "output",
+        state_db=tmp_path / "state" / "curator.db",
+        enable_music_curation=False,
+        enable_video_curation=True,
+        enable_movies=True,
+        enable_tv_shows=False,
+        enable_music_videos=False,
+        enable_ai_curation=False,
+        embed_metadata_tags=False,
+        enable_rich_data_sync=False,
+    )
+    movie = VideoTarget(media_kind="movie", title="Blade Runner", year="1982", tracks=[{"Key": "201"}])
+    pipeline = CurationPipeline(cfg)
+    try:
+        pipeline.jriver.discover_movies = MagicMock(return_value=[movie])
+        pipeline.video_aggregator.fetch_for_video = MagicMock(
+            return_value=(
+                VideoIdentity(media_kind="movie", title="Blade Runner", year="1982", tmdb_id="78"),
+                [ImageCandidate(url="https://tmdb.test/br.jpg", source="tmdb", priority=100)],
+            )
+        )
+        with (
+            patch("curator.pipeline.discover_artists") as mock_discover_music,
+            patch(
+                "curator.pipeline.download_image_bytes",
+                return_value=_make_jpeg_bytes(1920, 1080, pattern=0),
+            ),
+        ):
+            stats = pipeline.run(media="all", dry_run=False)
+            mock_discover_music.assert_not_called()
+
+        assert stats.images_saved == 1
+        assert (cfg.output_dir / "_movies" / "Blade Runner (1982)").exists()
+    finally:
+        pipeline.close()
+
+
+def test_settings_store_overlay_validation_and_reset(tmp_path: Path) -> None:
+    base = Config(
+        output_dir=tmp_path / "output",
+        state_db=tmp_path / "state" / "curator.db",
+        enable_music_curation=True,
+        min_ai_quality_score=6,
+        ollama_music_prompt_extra="",
+        fanart_api_key="secret-key-must-stay-env",
+    )
+
+    # Initial payload has 0 overrides and does not expose secrets
+    initial = get_settings_payload(base)
+    assert initial["override_count"] == 0
+    assert initial["env_status"]["fanart_configured"] is True
+    assert all(f["key"] != "fanart_api_key" for f in initial["fields"])
+
+    # Save overrides (unknown/secret keys must be ignored)
+    saved = save_settings_overrides(
+        base,
+        {
+            "enable_music_curation": False,
+            "min_ai_quality_score": 8,
+            "ollama_music_prompt_extra": "Prefer live concert photos.",
+            "ignore_artists": "Various Artists, Soundtrack",
+            "fanart_api_key": "attempted-overwrite",
+        },
+    )
+    assert saved["override_count"] == 4
+
+    eff = load_effective_config(base)
+    assert eff.enable_music_curation is False
+    assert eff.min_ai_quality_score == 8
+    assert eff.ollama_music_prompt_extra == "Prefer live concert photos."
+    assert eff.ignore_artists == ["Various Artists", "Soundtrack"]
+    assert eff.fanart_api_key == "secret-key-must-stay-env"
+
+    # Setting a value back to the .env default removes its SQLite override
+    reverted = save_settings_overrides(base, {"min_ai_quality_score": 6})
+    assert reverted["override_count"] == 3
+
+    # Out-of-range value raises ValueError
+    try:
+        save_settings_overrides(base, {"min_ai_quality_score": 99})
+        assert False, "Expected ValueError for min_ai_quality_score > 10"
+    except ValueError:
+        pass
+
+    # Reset clears all overrides
+    cleared = reset_settings_overrides(base)
+    assert cleared["override_count"] == 0
+    assert load_effective_config(base).enable_music_curation is True
+
+
+def test_job_manager_single_active_job_and_logs(tmp_path: Path) -> None:
+    import logging
+    import threading
+
+    cfg = Config(
+        output_dir=tmp_path / "output",
+        state_db=tmp_path / "state" / "curator.db",
+    )
+    jm = JobManager(cfg)
+    gate = threading.Event()
+    entered = threading.Event()
+
+    def _slow_job(_effective: Config) -> RunStats:
+        entered.set()
+        logging.getLogger("curator.test").info("Job running test line")
+        gate.wait(timeout=5)
+        return RunStats(artists_seen=1, artists_processed=1, images_saved=3)
+
+    started, snap = jm.start_background("run", "Test run", _slow_job)
+    assert started is True
+    assert snap["running"] is True
+    assert entered.wait(timeout=2)
+
+    # Second concurrent job is rejected cleanly
+    started2, snap2 = jm.start_background("run", "Duplicate", _slow_job)
+    assert started2 is False
+    assert snap2["running"] is True
+
+    gate.set()
+    # Wait briefly for thread completion
+    for _ in range(50):
+        if not jm.is_running():
+            break
+        threading.Event().wait(0.05)
+
+    final = jm.status()
+    assert final["running"] is False
+    assert final["error"] is None
+    assert final["result"]["images_saved"] == 3
+    assert any("Job running test line" in line for line in final["logs"])
 

@@ -16,8 +16,10 @@ from dotenv import load_dotenv
 from .ai_curator import OllamaCurator
 from .config import Config
 from .db import StateDB
+from .jobs import JobManager
 from .jriver import JRiverClient, discover_artists
-from .pipeline import CurationPipeline
+from .pipeline import CurationPipeline, RunStats
+from .settings_store import load_effective_config
 from .sources import CandidateAggregator
 from .video_sources import VideoCandidateAggregator, VideoTarget
 from .web_ui import start_web_ui_background
@@ -33,7 +35,8 @@ def _configure_logging(level_name: str) -> None:
 
 
 def _cmd_run(args: argparse.Namespace, config: Config) -> int:
-    pipeline = CurationPipeline(config)
+    effective = load_effective_config(config)
+    pipeline = CurationPipeline(effective)
     try:
         artists = [args.artist] if args.artist else None
         pipeline.run(
@@ -59,23 +62,33 @@ def _cmd_daemon(args: argparse.Namespace, config: Config) -> int:
     signal.signal(signal.SIGTERM, _handle_signal)
     signal.signal(signal.SIGINT, _handle_signal)
 
-    interval_seconds = max(60.0, config.schedule_interval_hours * 3600.0)
     logger = logging.getLogger(__name__)
-    logger.info("Starting daemon mode (interval=%.2f hours)", config.schedule_interval_hours)
+    effective_init = load_effective_config(config)
+    logger.info("Starting daemon mode (interval=%.2f hours)", effective_init.schedule_interval_hours)
 
-    web_server = start_web_ui_background(config) if config.enable_web_ui else None
+    job_manager = JobManager(config)
+    web_server = (
+        start_web_ui_background(config, job_manager=job_manager) if config.enable_web_ui else None
+    )
 
     try:
         while not stop_event.is_set():
-            pipeline = CurationPipeline(config)
-            try:
-                pipeline.run(limit=args.limit, force=False, dry_run=False)
-            except Exception:
-                logger.exception("Unhandled error during scheduled curation run")
-            finally:
-                pipeline.close()
+            def _scheduled_pass(effective_cfg: Config) -> RunStats:
+                pipeline = CurationPipeline(effective_cfg)
+                try:
+                    return pipeline.run(limit=args.limit, force=False, dry_run=False)
+                finally:
+                    pipeline.close()
 
-            logger.info("Sleeping %.2f hours until next run...", config.schedule_interval_hours)
+            started = job_manager.run_blocking(
+                "scheduled_run", "Scheduled curation pass", _scheduled_pass
+            )
+            if not started:
+                logger.info("Skipping scheduled pass because another job is already running.")
+
+            effective_now = load_effective_config(config)
+            interval_seconds = max(60.0, effective_now.schedule_interval_hours * 3600.0)
+            logger.info("Sleeping %.2f hours until next run...", effective_now.schedule_interval_hours)
             stop_event.wait(timeout=interval_seconds)
     finally:
         if web_server is not None:
@@ -105,7 +118,8 @@ def _cmd_web(_args: argparse.Namespace, config: Config) -> int:
 
 
 def _cmd_sync_rich_data(args: argparse.Namespace, config: Config) -> int:
-    pipeline = CurationPipeline(config)
+    effective = load_effective_config(config)
+    pipeline = CurationPipeline(effective)
     try:
         artists = [args.artist] if args.artist else None
         overwrite = True if args.overwrite else None
@@ -131,15 +145,19 @@ def _cmd_status(_args: argparse.Namespace, config: Config) -> int:
 
 
 def _cmd_test_jriver(_args: argparse.Namespace, config: Config) -> int:
-    if config.artist_source in {"jriver", "both"}:
+    config = load_effective_config(config)
+    if config.artist_source in {"jriver", "both"} or config.enable_video_curation:
         client = JRiverClient(config)
         info = client.ping()
         print("JRiver MCWS Alive:", json.dumps(info, indent=2))
-    artists = discover_artists(config)
-    print(f"Discovered {len(artists)} artists (source={config.artist_source}). Sample:")
-    for name in artists[:15]:
-        print(f"  - {name}")
-    if config.enable_video_curation and config.artist_source in {"jriver", "both"}:
+    if config.enable_music_curation:
+        artists = discover_artists(config)
+        print(f"Discovered {len(artists)} artists (source={config.artist_source}). Sample:")
+        for name in artists[:15]:
+            print(f"  - {name}")
+    else:
+        print("Music curation disabled (ENABLE_MUSIC_CURATION=false).")
+    if config.enable_video_curation:
         client = JRiverClient(config)
         if config.enable_movies:
             movies = client.discover_movies()
@@ -158,6 +176,7 @@ def _cmd_test_jriver(_args: argparse.Namespace, config: Config) -> int:
 
 
 def _cmd_test_ollama(_args: argparse.Namespace, config: Config) -> int:
+    config = load_effective_config(config)
     curator = OllamaCurator(config)
     found, models = curator.check_health()
     print(f"Ollama host: {config.ollama_host}")
@@ -242,7 +261,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--media",
         choices=["all", "music", "video", "movies", "tv", "music-videos"],
         default="all",
-        help="Select media types to curate (default: all; video runs under 'all' when ENABLE_VIDEO_CURATION=true).",
+        help="Select media types to curate (default: all, respecting ENABLE_MUSIC_CURATION and ENABLE_VIDEO_CURATION).",
     )
     p_run.set_defaults(func=_cmd_run)
 

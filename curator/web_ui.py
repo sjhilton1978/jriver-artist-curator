@@ -15,6 +15,7 @@ from urllib.parse import parse_qs, unquote, urlencode, urlparse
 
 from PIL import Image, ImageDraw
 
+from .ai_curator import OllamaCurator
 from .config import Config
 from .db import StateDB
 from .image_ops import (
@@ -23,7 +24,14 @@ from .image_ops import (
     list_artist_image_files,
     sanitize_folder_name,
 )
+from .jobs import JobManager
 from .jriver import JRiverClient
+from .settings_store import (
+    get_settings_payload,
+    load_effective_config,
+    reset_settings_overrides,
+    save_settings_overrides,
+)
 from .web_auth import AuthManager, SessionInfo, sanitize_next_path
 
 logger = logging.getLogger(__name__)
@@ -412,6 +420,50 @@ _HTML_PAGE = """<!DOCTYPE html>
   table { width: 100%; border-collapse: collapse; font-size: 13px; }
   th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); }
   th { color: var(--muted); font-weight: 500; }
+  #jobBanner { display: none; background: #141b2d; border-bottom: 1px solid #2b4474; padding: 8px 16px;
+               font-size: 13px; }
+  .job-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
+  .job-left { display: flex; align-items: center; gap: 9px; min-width: 0; flex: 1; }
+  .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--accent); flex-shrink: 0; }
+  .dot.pulse { animation: pulse 1.3s ease-in-out infinite; }
+  .dot.ok { background: var(--ok); }
+  .dot.err { background: var(--danger); }
+  @keyframes pulse { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: 0.4; transform: scale(0.8); } }
+  .job-log-line { color: var(--muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .log-box { margin-top: 8px; background: #090b10; border: 1px solid var(--border); border-radius: 8px;
+             padding: 10px; max-height: 220px; overflow-y: auto; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+             font-size: 11.5px; line-height: 1.45; color: #c7d2e8; white-space: pre-wrap; word-break: break-word; }
+  .panel-card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; margin-bottom: 14px; }
+  .panel-card h3 { margin: 0 0 10px 0; font-size: 15px; font-weight: 600; display: flex; align-items: center; gap: 8px; }
+  .run-row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+  .run-row select, .field-ctrl input[type="text"], .field-ctrl input[type="number"], .field-ctrl textarea {
+    background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 7px;
+    padding: 7px 10px; font-size: 13px; font-family: inherit;
+  }
+  .field-ctrl input[type="text"], .field-ctrl textarea { width: 100%; }
+  .field-ctrl input[type="number"] { width: 130px; }
+  .field-ctrl textarea { resize: vertical; min-height: 66px; line-height: 1.4; }
+  .settings-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(310px, 1fr)); gap: 12px; }
+  .setting-item { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px;
+                  display: flex; flex-direction: column; gap: 6px; }
+  .setting-item.wide { grid-column: 1 / -1; }
+  .setting-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .setting-label { font-size: 13px; font-weight: 600; }
+  .setting-desc { font-size: 11.5px; color: var(--muted); line-height: 1.35; }
+  .tag-ovr { font-size: 10px; padding: 1px 6px; border-radius: 999px; background: rgba(76,141,255,0.2);
+             color: #8ab6ff; border: 1px solid rgba(76,141,255,0.45); }
+  .tag-env { font-size: 10px; padding: 1px 6px; border-radius: 6px; background: var(--bg); color: var(--muted);
+             font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .chk-row { display: inline-flex; align-items: center; gap: 7px; font-size: 13px; cursor: pointer; }
+  .chk-row input[type="checkbox"] { width: 16px; height: 16px; accent-color: var(--accent); cursor: pointer; }
+  .env-pills { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+  .env-pill { font-size: 11.5px; padding: 3px 8px; border-radius: 6px; background: var(--bg);
+              border: 1px solid var(--border); color: var(--muted); }
+  .env-pill.on { border-color: rgba(48,164,108,0.5); color: #7ce3b0; }
+  .model-chips { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 4px; }
+  .model-chip { font-size: 11px; padding: 2px 7px; border-radius: 6px; background: var(--bg);
+                border: 1px solid var(--border); color: var(--muted); cursor: pointer; }
+  .model-chip:hover { border-color: var(--accent); color: var(--text); }
   @media (max-width: 780px) {
     .layout { flex-direction: column; }
     aside { width: 100%; max-height: 36vh; border-right: none; border-bottom: 1px solid var(--border); }
@@ -423,12 +475,28 @@ _HTML_PAGE = """<!DOCTYPE html>
   <h1><img src="/favicon.svg" alt="" />JRiver Backdrop Curator <span class="tagline">· Theater View Slideshow Reviewer</span></h1>
   <div class="top-actions">
     <button id="nowPlayingBtn" class="primary">▶ Now Playing</button>
+    <button id="settingsTabBtn">⚙ Settings &amp; Run</button>
     <button id="blocklistTabBtn">Blocklist</button>
     <button id="refreshBtn">↻ Refresh</button>
     <span id="userBadge" class="sub" style="display:none"></span>
     <a id="logoutBtn" href="/logout" style="display:none;text-decoration:none"><button type="button">Sign out</button></a>
   </div>
 </header>
+<div id="jobBanner">
+  <div class="job-bar">
+    <div class="job-left">
+      <span id="jobDot" class="dot"></span>
+      <strong id="jobTitle">Idle</strong>
+      <span id="jobMeta" class="sub"></span>
+      <span id="jobLastLog" class="job-log-line"></span>
+    </div>
+    <div style="display:flex;gap:6px">
+      <button id="toggleLogsBtn" type="button" style="padding:4px 9px;font-size:12px">Logs</button>
+      <button id="dismissBannerBtn" type="button" style="padding:4px 9px;font-size:12px;display:none">✕</button>
+    </div>
+  </div>
+  <pre id="jobLogBox" class="log-box" style="display:none"></pre>
+</div>
 <div class="layout">
   <aside>
     <div class="sidebar-controls">
@@ -497,12 +565,18 @@ async function loadAuthInfo() {
 async function loadArtists() {
   const res = await apiFetch("/api/artists");
   allArtists = await res.json();
+  if (allArtists.length && !allArtists.some(a => (a.media_kind || "music") === activeKind)) {
+    activeKind = allArtists[0].media_kind || "music";
+    selectedKind = activeKind;
+    document.querySelectorAll("#kindRow button").forEach(b => b.classList.toggle("active", b.dataset.kind === activeKind));
+  }
   renderSidebar();
 }
 
 function renderSidebar() {
-  const hasVideo = allArtists.some(a => a.media_kind !== "music");
-  document.getElementById("kindRow").style.display = hasVideo ? "flex" : "none";
+  const kindsPresent = new Set(allArtists.map(a => a.media_kind || "music"));
+  const showKindRow = kindsPresent.size > 1 || kindsPresent.has("movie") || kindsPresent.has("tv");
+  document.getElementById("kindRow").style.display = showKindRow ? "flex" : "none";
   const q = document.getElementById("searchBox").value.trim().toLowerCase();
   const ul = document.getElementById("artistList");
   const filtered = allArtists.filter(a => {
@@ -533,16 +607,24 @@ async function selectArtist(name, kind = "music") {
   pane.innerHTML = `<div class="sub">Loading ${esc(name)}...</div>`;
   const res = await apiFetch("/api/artists/" + encodeURIComponent(name) + "/images?kind=" + encodeURIComponent(kind));
   const data = await res.json();
+  const recurateBtn = `<button class="recurate-btn" data-artist="${esc(data.artist)}" data-kind="${esc(data.media_kind || kind)}">↻ Re-curate</button>`;
   if (!data.images.length) {
     pane.innerHTML = `
-      <div class="main-head"><h2>${esc(data.artist)}</h2><span class="sub">0 images saved</span></div>
-      <div class="sub">No images on disk for this artist yet.</div>`;
+      <div class="main-head">
+        <div><h2>${esc(data.artist)}</h2><span class="sub">0 images saved</span></div>
+        <div>${recurateBtn}</div>
+      </div>
+      <div class="sub">No images on disk for this item yet. Click <strong>↻ Re-curate</strong> to search again.</div>`;
+    pane.querySelector(".recurate-btn").onclick = e => triggerRecurate(e.currentTarget.dataset.artist, e.currentTarget.dataset.kind);
     return;
   }
   pane.innerHTML = `
     <div class="main-head">
-      <h2>${esc(data.artist)}</h2>
-      <span class="sub">${data.count} image(s) ${data.has_zip ? "• Rich Data zip ready" : ""}</span>
+      <div>
+        <h2>${esc(data.artist)}</h2>
+        <span class="sub">${data.count} image(s) ${data.has_zip ? "• Rich Data zip ready" : ""}</span>
+      </div>
+      <div>${recurateBtn}</div>
     </div>
     <div class="grid">
       ${data.images.map((img, idx) => `
@@ -572,6 +654,8 @@ async function selectArtist(name, kind = "music") {
   pane.querySelectorAll(".reject-btn").forEach(btn => {
     btn.onclick = () => rejectImage(btn.dataset.artist, btn.dataset.filename, btn.dataset.card, btn.dataset.kind);
   });
+  const rcBtn = pane.querySelector(".recurate-btn");
+  if (rcBtn) rcBtn.onclick = () => triggerRecurate(rcBtn.dataset.artist, rcBtn.dataset.kind);
 }
 
 function openLightbox(url) {
@@ -651,6 +735,282 @@ async function unblock(id) {
   }
 }
 
+let lastJobRunning = false;
+let lastCompletedJobId = 0;
+let jobPollTimer = null;
+let logsExpanded = false;
+let dismissedJobId = 0;
+
+function renderJobBanner(job) {
+  const banner = document.getElementById("jobBanner");
+  const dot = document.getElementById("jobDot");
+  const title = document.getElementById("jobTitle");
+  const meta = document.getElementById("jobMeta");
+  const lastLog = document.getElementById("jobLastLog");
+  const logBox = document.getElementById("jobLogBox");
+  const dismissBtn = document.getElementById("dismissBannerBtn");
+
+  if (!job || !job.job_id || (!job.running && dismissedJobId === job.job_id)) {
+    banner.style.display = "none";
+    return;
+  }
+  banner.style.display = "block";
+  dot.className = "dot " + (job.running ? "pulse" : (job.error ? "err" : "ok"));
+  title.textContent = job.running ? (job.description || "Running...") : (job.error ? `Failed: ${job.description}` : `Done: ${job.description}`);
+  const parts = [];
+  if (job.elapsed_seconds != null) parts.push(`${job.elapsed_seconds}s`);
+  if (!job.running && job.result) {
+    parts.push(`saved=${job.result.images_saved ?? 0}`);
+    if (job.result.rich_data_zips_updated) parts.push(`zips=${job.result.rich_data_zips_updated}`);
+  }
+  if (job.error) parts.push(job.error);
+  meta.textContent = parts.join(" · ");
+  const logs = job.logs || [];
+  lastLog.textContent = logs.length ? logs[logs.length - 1] : "";
+  logBox.textContent = logs.join("\\n");
+  logBox.style.display = logsExpanded ? "block" : "none";
+  if (logsExpanded) logBox.scrollTop = logBox.scrollHeight;
+  dismissBtn.style.display = job.running ? "none" : "inline-block";
+  dismissBtn.onclick = () => { dismissedJobId = job.job_id; banner.style.display = "none"; };
+}
+
+async function pollJobStatus() {
+  try {
+    const res = await apiFetch("/api/jobs/status");
+    const job = await res.json();
+    renderJobBanner(job);
+    const justFinished = lastJobRunning && !job.running && job.job_id && job.job_id !== lastCompletedJobId;
+    lastJobRunning = Boolean(job.running);
+    if (justFinished) {
+      lastCompletedJobId = job.job_id;
+      toast(job.error ? `Job failed: ${job.error}` : `Finished: ${job.description} (saved ${job.result?.images_saved ?? 0})`);
+      await loadArtists();
+      if (selectedArtist) selectArtist(selectedArtist, selectedKind);
+    }
+    clearTimeout(jobPollTimer);
+    jobPollTimer = setTimeout(pollJobStatus, job.running ? 2000 : 15000);
+  } catch (_e) {
+    clearTimeout(jobPollTimer);
+    jobPollTimer = setTimeout(pollJobStatus, 15000);
+  }
+}
+
+async function triggerJob(payload) {
+  const res = await apiFetch("/api/jobs/run", {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json();
+  if (!res.ok || !data.ok) {
+    toast(data.error || "Could not start job");
+    if (data.job) renderJobBanner(data.job);
+    return;
+  }
+  dismissedJobId = 0;
+  lastJobRunning = true;
+  renderJobBanner(data.job);
+  toast(`Started: ${data.job.description}`);
+  clearTimeout(jobPollTimer);
+  jobPollTimer = setTimeout(pollJobStatus, 1500);
+}
+
+function triggerRecurate(artist, kind) {
+  triggerJob({action: "recurate", artist, media_kind: kind, force: true});
+}
+
+const GROUP_TITLES = {
+  media: "Media Discovery & Rich Data Sync",
+  ai: "Local Ollama Vision Curation & Prompts",
+  quality: "Targets & Image Quality Thresholds",
+  sources: "Free Sources & Schedule",
+};
+
+function renderFieldInput(f, ollamaModels) {
+  if (f.kind === "bool") {
+    return `<label class="chk-row"><input type="checkbox" data-key="${esc(f.key)}" data-kind="bool" ${f.value ? "checked" : ""} /> Enabled</label>`;
+  }
+  if (f.kind === "text") {
+    return `<textarea data-key="${esc(f.key)}" data-kind="text" placeholder="Optional extra guidance...">${esc(f.value || "")}</textarea>`;
+  }
+  if (f.kind === "int" || f.kind === "float") {
+    const step = f.kind === "float" ? "0.05" : "1";
+    const minAttr = f.min != null ? `min="${f.min}"` : "";
+    const maxAttr = f.max != null ? `max="${f.max}"` : "";
+    return `<input type="number" step="${step}" ${minAttr} ${maxAttr} data-key="${esc(f.key)}" data-kind="${f.kind}" value="${esc(f.value)}" />`;
+  }
+  if (f.kind === "list") {
+    const joined = Array.isArray(f.value) ? f.value.join(", ") : (f.value || "");
+    return `<input type="text" data-key="${esc(f.key)}" data-kind="list" value="${esc(joined)}" />`;
+  }
+  if (f.key === "ollama_model") {
+    const chips = (ollamaModels || []).map(m =>
+      `<span class="model-chip" data-model="${esc(m)}">${esc(m)}</span>`
+    ).join("");
+    return `<input type="text" list="ollamaModelsList" data-key="${esc(f.key)}" data-kind="str" value="${esc(f.value || "")}" />
+      <datalist id="ollamaModelsList">${(ollamaModels || []).map(m => `<option value="${esc(m)}"></option>`).join("")}</datalist>
+      ${chips ? `<div class="model-chips">${chips}</div>` : ""}`;
+  }
+  return `<input type="text" data-key="${esc(f.key)}" data-kind="str" value="${esc(f.value || "")}" />`;
+}
+
+async function showSettings() {
+  selectedArtist = null;
+  renderSidebar();
+  const pane = document.getElementById("mainPane");
+  pane.innerHTML = `<div class="sub">Loading settings...</div>`;
+
+  const [setRes, olRes] = await Promise.all([
+    apiFetch("/api/settings"),
+    apiFetch("/api/ollama/models").catch(() => null),
+  ]);
+  const data = await setRes.json();
+  let ollamaModels = [];
+  if (olRes && olRes.ok) {
+    const ol = await olRes.json();
+    ollamaModels = ol.models || [];
+  }
+
+  const groups = ["media", "ai", "quality", "sources"];
+  const env = data.env_status || {};
+  const statusPills = [
+    ["JRiver", env.jriver_url, true],
+    ["Ollama", env.ollama_host, true],
+    ["Fanart.tv key", env.fanart_configured ? "configured" : "not set", env.fanart_configured],
+    ["TMDb key", env.tmdb_configured ? "configured" : "not set", env.tmdb_configured],
+    ["Discogs", env.discogs_configured ? "configured" : "not set", env.discogs_configured],
+    ["Genius", env.genius_configured ? "configured" : "not set", env.genius_configured],
+    ["SearXNG", env.searxng_configured ? "configured" : "not set", env.searxng_configured],
+    ["JRiver Auth", env.jriver_auth_configured ? "configured" : "not set", env.jriver_auth_configured],
+  ];
+
+  const cardsHtml = groups.map(g => {
+    const items = (data.fields || []).filter(f => f.group === g);
+    return `
+      <div class="panel-card">
+        <h3>${esc(GROUP_TITLES[g] || g)}</h3>
+        <div class="settings-grid">
+          ${items.map(f => `
+            <div class="setting-item ${f.kind === "text" || f.kind === "list" ? "wide" : ""}">
+              <div class="setting-head">
+                <span class="setting-label">${esc(f.label)}</span>
+                <span style="display:flex;gap:5px;align-items:center">
+                  ${f.overridden ? `<span class="tag-ovr">UI override</span>` : ""}
+                  <span class="tag-env">${esc(f.env_var)}</span>
+                </span>
+              </div>
+              <div class="setting-desc">${esc(f.description)}</div>
+              <div class="field-ctrl">${renderFieldInput(f, ollamaModels)}</div>
+            </div>
+          `).join("")}
+        </div>
+      </div>`;
+  }).join("");
+
+  pane.innerHTML = `
+    <div class="main-head">
+      <div>
+        <h2>Settings &amp; Manual Runs</h2>
+        <span class="sub">Overrides save to SQLite (${data.override_count || 0} active) and apply immediately on the next run.</span>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <button id="saveSettingsTopBtn" class="primary">Save Settings</button>
+        <button id="resetSettingsBtn">Reset to .env Defaults</button>
+      </div>
+    </div>
+
+    <div class="panel-card">
+      <h3>Manual Actions</h3>
+      <div class="run-row">
+        <select id="runMediaSel">
+          <option value="all">Configured default (all enabled)</option>
+          <option value="music">Music only</option>
+          <option value="video">Video only (Movies + TV + Music Videos)</option>
+          <option value="movies">Movies only</option>
+          <option value="tv">TV Shows only</option>
+          <option value="music-videos">Music Videos only</option>
+        </select>
+        <label class="chk-row"><input type="checkbox" id="runMissingChk" /> Missing only (0 images)</label>
+        <label class="chk-row"><input type="checkbox" id="runForceChk" /> Force recheck</label>
+        <button id="runNowBtn" class="primary">▶ Run Curation Now</button>
+        <button id="syncRichDataBtn">⇄ Sync Rich Data Now</button>
+      </div>
+    </div>
+
+    <form id="settingsForm">${cardsHtml}</form>
+
+    <div class="panel-card">
+      <h3>Environment-Managed Settings (.env)</h3>
+      <div class="sub">Paths, container ports, API keys, and Web UI / OIDC authentication stay in <code>.env</code> for security.</div>
+      <div class="env-pills">
+        ${statusPills.map(([k, v, on]) => `<span class="env-pill ${on ? "on" : ""}">${esc(k)}: ${esc(v)}</span>`).join("")}
+      </div>
+    </div>
+
+    <div style="display:flex;gap:8px;margin-bottom:24px">
+      <button id="saveSettingsBotBtn" class="primary">Save Settings</button>
+    </div>`;
+
+  pane.querySelectorAll(".model-chip").forEach(chip => {
+    chip.onclick = () => {
+      const inp = pane.querySelector('input[data-key="ollama_model"]');
+      if (inp) inp.value = chip.dataset.model;
+    };
+  });
+
+  document.getElementById("runNowBtn").onclick = () => {
+    triggerJob({
+      action: "run",
+      media: document.getElementById("runMediaSel").value,
+      missing_only: document.getElementById("runMissingChk").checked,
+      force: document.getElementById("runForceChk").checked,
+    });
+  };
+  document.getElementById("syncRichDataBtn").onclick = () => {
+    triggerJob({
+      action: "sync_rich_data",
+      media: document.getElementById("runMediaSel").value,
+    });
+  };
+
+  async function saveAllSettings() {
+    const values = {};
+    pane.querySelectorAll("#settingsForm [data-key]").forEach(el => {
+      const key = el.dataset.key;
+      const kind = el.dataset.kind;
+      if (kind === "bool") values[key] = el.checked;
+      else values[key] = el.value;
+    });
+    const res = await apiFetch("/api/settings", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({values}),
+    });
+    const out = await res.json();
+    if (!res.ok || !out.ok) {
+      toast("Save failed: " + (out.error || res.status));
+      return;
+    }
+    toast("Settings saved");
+    showSettings();
+  }
+
+  document.getElementById("saveSettingsTopBtn").onclick = saveAllSettings;
+  document.getElementById("saveSettingsBotBtn").onclick = saveAllSettings;
+  document.getElementById("resetSettingsBtn").onclick = async () => {
+    if (!confirm("Reset all Web UI overrides back to your .env defaults?")) return;
+    const res = await apiFetch("/api/settings/reset", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({}),
+    });
+    if (res.ok) {
+      toast("Reset all settings to .env defaults");
+      showSettings();
+    }
+  };
+}
+
 document.getElementById("searchBox").addEventListener("input", renderSidebar);
 document.querySelectorAll("#kindRow button").forEach(btn => {
   btn.onclick = () => {
@@ -669,20 +1029,28 @@ document.querySelectorAll("#countRow button").forEach(btn => {
   };
 });
 document.getElementById("nowPlayingBtn").onclick = jumpNowPlaying;
+document.getElementById("settingsTabBtn").onclick = showSettings;
 document.getElementById("blocklistTabBtn").onclick = showBlocklist;
 document.getElementById("refreshBtn").onclick = () => {
   loadArtists().then(() => { if (selectedArtist) selectArtist(selectedArtist, selectedKind); });
 };
+document.getElementById("toggleLogsBtn").onclick = () => {
+  logsExpanded = !logsExpanded;
+  const logBox = document.getElementById("jobLogBox");
+  logBox.style.display = logsExpanded ? "block" : "none";
+  if (logsExpanded) logBox.scrollTop = logBox.scrollHeight;
+};
 
 loadAuthInfo();
 loadArtists();
+pollJobStatus();
 </script>
 </body>
 </html>
 """
 
 
-def _make_handler(config: Config, auth: AuthManager):
+def _make_handler(config: Config, auth: AuthManager, jobs: JobManager):
     jriver = JRiverClient(config)
 
     class ReviewHandler(BaseHTTPRequestHandler):
@@ -893,6 +1261,38 @@ def _make_handler(config: Config, auth: AuthManager):
                         db.close()
                     return
 
+                if path == "/api/settings":
+                    self._send_json(get_settings_payload(config))
+                    return
+
+                if path == "/api/ollama/models":
+                    effective = load_effective_config(config)
+                    try:
+                        found, models = OllamaCurator(effective).check_health()
+                        self._send_json(
+                            {
+                                "ok": True,
+                                "found": found,
+                                "configured": effective.ollama_model,
+                                "models": models,
+                            }
+                        )
+                    except Exception as exc:
+                        self._send_json(
+                            {
+                                "ok": False,
+                                "found": False,
+                                "configured": effective.ollama_model,
+                                "models": [],
+                                "error": str(exc),
+                            }
+                        )
+                    return
+
+                if path == "/api/jobs/status":
+                    self._send_json(jobs.status())
+                    return
+
                 if path.startswith("/api/artists/") and path.endswith("/images"):
                     raw_artist = path[len("/api/artists/") : -len("/images")]
                     artist_name = unquote(raw_artist)
@@ -965,12 +1365,85 @@ def _make_handler(config: Config, auth: AuthManager):
             if self._require_auth(is_api=True) is None:
                 return
 
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+            except Exception:
+                self._send_json({"ok": False, "error": "Invalid JSON body"}, status=HTTPStatus.BAD_REQUEST)
+                return
+
+            if path == "/api/settings":
+                try:
+                    raw_values = body.get("values") if isinstance(body.get("values"), dict) else body
+                    payload = save_settings_overrides(config, raw_values)
+                    self._send_json({"ok": True, **payload})
+                except ValueError as exc:
+                    self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+                except Exception as exc:
+                    logger.exception("Web UI POST /api/settings error")
+                    self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
+                return
+
+            if path == "/api/settings/reset":
+                try:
+                    keys = body.get("keys")
+                    if keys is not None and not isinstance(keys, list):
+                        raise ValueError("keys must be a list")
+                    payload = reset_settings_overrides(config, keys)
+                    self._send_json({"ok": True, **payload})
+                except ValueError as exc:
+                    self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+                except Exception as exc:
+                    logger.exception("Web UI POST /api/settings/reset error")
+                    self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
+                return
+
+            if path == "/api/jobs/run":
+                action = str(body.get("action") or "run").strip().lower()
+                media = str(body.get("media") or "all").strip().lower()
+                if media not in {"all", "music", "video", "movies", "tv", "music-videos"}:
+                    self._send_json({"ok": False, "error": "Invalid media option"}, status=HTTPStatus.BAD_REQUEST)
+                    return
+
+                if action == "run":
+                    started, snap = jobs.trigger_run(
+                        media=media,
+                        missing_only=bool(body.get("missing_only", False)),
+                        force=bool(body.get("force", False)),
+                    )
+                elif action == "sync_rich_data":
+                    started, snap = jobs.trigger_sync_rich_data(media=media)
+                elif action == "recurate":
+                    artist = str(body.get("artist") or "").strip()
+                    media_kind = str(body.get("media_kind") or "music").strip().lower()
+                    if media_kind not in {"music", "movie", "tv"}:
+                        media_kind = "music"
+                    if not artist:
+                        self._send_json(
+                            {"ok": False, "error": "artist is required for recurate"},
+                            status=HTTPStatus.BAD_REQUEST,
+                        )
+                        return
+                    started, snap = jobs.trigger_recurate_item(
+                        artist, media_kind=media_kind, force=bool(body.get("force", True))
+                    )
+                else:
+                    self._send_json({"ok": False, "error": f"Unknown action: {action}"}, status=HTTPStatus.BAD_REQUEST)
+                    return
+
+                if not started:
+                    self._send_json(
+                        {"ok": False, "error": "Another job is already running.", "job": snap},
+                        status=HTTPStatus.CONFLICT,
+                    )
+                    return
+                self._send_json({"ok": True, "job": snap}, status=HTTPStatus.ACCEPTED)
+                return
+
             if path != "/api/reject":
                 self.send_error(HTTPStatus.NOT_FOUND)
                 return
             try:
-                length = int(self.headers.get("Content-Length", "0"))
-                body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
                 artist = str(body.get("artist") or "").strip()
                 filename = str(body.get("filename") or "").strip()
                 reason = str(body.get("reason") or "user_rejected").strip()
@@ -984,7 +1457,7 @@ def _make_handler(config: Config, auth: AuthManager):
                     )
                     return
                 res = reject_artist_image(
-                    config, artist, filename, reason=reason, media_kind=media_kind
+                    load_effective_config(config), artist, filename, reason=reason, media_kind=media_kind
                 )
                 self._send_json(res)
             except FileNotFoundError as exc:
@@ -1018,11 +1491,14 @@ def _make_handler(config: Config, auth: AuthManager):
     return ReviewHandler
 
 
-def start_web_ui_background(config: Config) -> ThreadingHTTPServer:
+def start_web_ui_background(
+    config: Config, *, job_manager: JobManager | None = None
+) -> ThreadingHTTPServer:
     """Start the Web Review UI server in a background daemon thread."""
     auth = AuthManager(config)
+    jobs = job_manager if job_manager is not None else JobManager(config)
     server = ThreadingHTTPServer(
-        (config.web_ui_host, config.web_ui_port), _make_handler(config, auth)
+        (config.web_ui_host, config.web_ui_port), _make_handler(config, auth, jobs)
     )
     thread = threading.Thread(target=server.serve_forever, name="web-ui", daemon=True)
     thread.start()

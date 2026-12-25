@@ -44,6 +44,10 @@ class Config:
         default_factory=lambda: Path(os.getenv("STATE_DB", "/state/curator.db"))
     )
 
+    # Music / Artist curation toggle (set false for video-only mode)
+    enable_music_curation: bool = field(
+        default_factory=lambda: _get_bool("ENABLE_MUSIC_CURATION", True)
+    )
     # Artist discovery: "jriver", "folder", or "both"
     artist_source: str = field(
         default_factory=lambda: os.getenv("ARTIST_SOURCE", "jriver").strip().lower()
@@ -181,6 +185,12 @@ class Config:
     )
     ollama_keep_alive: str = field(default_factory=lambda: os.getenv("OLLAMA_KEEP_ALIVE", "5m"))
     min_ai_quality_score: int = field(default_factory=lambda: _get_int("MIN_AI_QUALITY_SCORE", 6))
+    ollama_music_prompt_extra: str = field(
+        default_factory=lambda: os.getenv("OLLAMA_MUSIC_PROMPT_EXTRA", "").strip()
+    )
+    ollama_video_prompt_extra: str = field(
+        default_factory=lambda: os.getenv("OLLAMA_VIDEO_PROMPT_EXTRA", "").strip()
+    )
 
     # Built-in Web Review UI
     enable_web_ui: bool = field(default_factory=lambda: _get_bool("ENABLE_WEB_UI", True))

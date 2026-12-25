@@ -73,7 +73,11 @@ class CurationPipeline:
         media: str = "all",
     ) -> RunStats:
         stats = RunStats()
-        run_music = media in {"all", "music"} or artists is not None
+        run_music = (
+            media == "music"
+            or artists is not None
+            or (media == "all" and self.config.enable_music_curation)
+        )
         run_movies = media in {"video", "movies"} or (
             media == "all" and artists is None and self.config.enable_video_curation and self.config.enable_movies
         )
@@ -184,6 +188,68 @@ class CurationPipeline:
         )
         return stats
 
+    def recurate_video_item(
+        self,
+        name: str,
+        media_kind: str,
+        *,
+        force: bool = True,
+        dry_run: bool = False,
+    ) -> RunStats:
+        """Re-curate a single movie or TV series (used by the Web UI Re-curate button)."""
+        stats = RunStats(artists_seen=1)
+        target: VideoTarget | None = None
+
+        try:
+            discovered = (
+                self.jriver.discover_movies()
+                if media_kind == "movie"
+                else self.jriver.discover_tv_series()
+            )
+            name_low = name.strip().lower()
+            for cand in discovered:
+                if cand.display_name.lower() == name_low or cand.title.lower() == name_low:
+                    target = cand
+                    break
+        except Exception as exc:
+            logger.debug("JRiver video lookup skipped during re-curate for '%s': %s", name, exc)
+
+        if target is None:
+            rec = self.db.get_video_item(f"{media_kind}:{name}")
+            if rec is not None:
+                target = VideoTarget(
+                    media_kind=rec.media_kind,
+                    title=rec.title,
+                    year=rec.year,
+                    tmdb_id=rec.tmdb_id,
+                    tvdb_id=rec.tvdb_id,
+                    imdb_id=rec.imdb_id,
+                )
+            else:
+                title, year = name.strip(), None
+                if media_kind == "movie" and title.endswith(")") and " (" in title:
+                    maybe_title, maybe_year = title.rsplit(" (", 1)
+                    year_str = maybe_year[:-1].strip()
+                    if len(year_str) == 4 and year_str.isdigit():
+                        title, year = maybe_title.strip(), year_str
+                target = VideoTarget(media_kind=media_kind, title=title, year=year)
+
+        self._process_video_target(
+            target,
+            stats=stats,
+            force=force,
+            dry_run=dry_run,
+            missing_only=False,
+        )
+        if self.config.enable_rich_data_sync and target.tracks:
+            self._sync_video_rich_data(
+                target,
+                stats=stats,
+                overwrite=self.config.rich_data_overwrite_existing,
+                dry_run=dry_run,
+            )
+        return stats
+
     def sync_rich_data(
         self,
         *,
@@ -199,7 +265,11 @@ class CurationPipeline:
             self.config.rich_data_overwrite_existing if overwrite is None else overwrite
         )
 
-        sync_music = media in {"all", "music"} or artists is not None
+        sync_music = (
+            media == "music"
+            or artists is not None
+            or (media == "all" and self.config.enable_music_curation)
+        )
         sync_movies = media in {"video", "movies"} or (
             media == "all" and artists is None and self.config.enable_video_curation and self.config.enable_movies
         )

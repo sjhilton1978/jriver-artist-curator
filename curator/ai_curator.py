@@ -64,6 +64,21 @@ Respond ONLY with valid JSON matching this exact schema:
 }"""
 
 
+_JSON_SCHEMA_MARKER = "Respond ONLY with valid JSON matching this exact schema:"
+
+
+def build_system_prompt(base_prompt: str, extra_rules: str = "") -> str:
+    """Append optional user-supplied curation rules while keeping the JSON schema instruction last."""
+    extra = extra_rules.strip()
+    if not extra:
+        return base_prompt
+    addition = f"Additional user curation rules (apply these alongside the rules above):\n- {extra}\n\n"
+    if _JSON_SCHEMA_MARKER in base_prompt:
+        head, tail = base_prompt.split(_JSON_SCHEMA_MARKER, 1)
+        return f"{head}{addition}{_JSON_SCHEMA_MARKER}{tail}"
+    return f"{base_prompt}\n\n{addition}"
+
+
 @dataclass
 class CurationVerdict:
     is_relevant: bool
@@ -139,7 +154,11 @@ class OllamaCurator:
             f"Evaluate this candidate {framing} for the musical artist {artist_name}. "
             "Judge only the visual content of the image and return JSON."
         )
-        return self._call_vision(preview_b64, _SYSTEM_PROMPT, user_prompt)
+        return self._call_vision(
+            preview_b64,
+            build_system_prompt(_SYSTEM_PROMPT, self.config.ollama_music_prompt_extra),
+            user_prompt,
+        )
 
     def evaluate_video(
         self, img: Image.Image, title: str, media_kind: str, year: str | None = None
@@ -151,7 +170,11 @@ class OllamaCurator:
             f"Evaluate this candidate widescreen TV slideshow backdrop for the {kind_label} {label}. "
             "Judge only the visual content of the image and return JSON."
         )
-        return self._call_vision(preview_b64, _VIDEO_SYSTEM_PROMPT, user_prompt)
+        return self._call_vision(
+            preview_b64,
+            build_system_prompt(_VIDEO_SYSTEM_PROMPT, self.config.ollama_video_prompt_extra),
+            user_prompt,
+        )
 
     def _call_vision(
         self, preview_b64: str, system_prompt: str, user_prompt: str

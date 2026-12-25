@@ -11,11 +11,11 @@ A locally hosted Docker service that builds and maintains a high-resolution, AI-
 - **Technical Filtering & Two-Tier Fallback:**
   - Enforces landscape aspect ratio and HD+ resolution (`1280×720+`, capped at 4K) with perceptual-hash (`pHash`) deduplication against both new candidates and existing files on disk.
   - Automatically relaxes thresholds (`800×500+`, aspect `≥ 0.95`) for sparse/obscure artists with fewer than `FALLBACK_MIN_IMAGES` (default `3`) strict widescreen hits, allowing clean `1000×1000` studio portraits from Deezer/Genius/Discogs without diluting major artists.
-- **Local AI Vision Curation (Ollama):** Vets candidates with a local vision model (e.g. `gemma4:E4B`, `gemma3:4b`, or `qwen2.5vl:7b`) to reject stock watermarks, tour-date flyers, screenshots, and poor crops while keeping clean promotional portraits, studio shots, live concert photos, and tasteful fanart backdrops.
+- **Local AI Vision Curation (Ollama):** Vets candidates with a local vision model (e.g. `gemma4:E4B`, `gemma3:4b`, or `qwen2.5vl:7b`) to reject stock watermarks, tour-date flyers, screenshots, and poor crops while keeping clean promotional portraits, studio shots, live concert photos, and tasteful fanart backdrops. Supports custom extra curation rules via `OLLAMA_MUSIC_PROMPT_EXTRA` and `OLLAMA_VIDEO_PROMPT_EXTRA`.
 - **Native JRiver MC 36 Rich Data Sync:** Automatically packages each artist's curated JPEGs into an uncompressed (`ZIP_STORED`) `artist_images.zip`, imports it into JRiver via MCWS (`Library/Import`), and links its integer `Key` to the artist's tracks (`File/SetInfo` on `Rich Data`) without overwriting existing Rich Data (such as album booklets).
 - **Embedded Metadata Tags:** Writes `EXIF:Artist`, `IPTC:By-line`/`Keywords`, and `XMP-dc:Creator` into every saved JPEG via ExifTool.
 - **Optional Video Support (Movies, TV Shows & Music Videos):** Discovers Movies, TV Series, and Music Videos via JRiver MCWS; curates textless 1080p/4K backdrops from **TheMovieDB (TMDb)**, **Fanart.tv**, and optional SearXNG; stores them under `_movies/` and `_tv/` (`movie_images.zip` / `series_images.zip`); links Music Videos directly to their artist's existing `artist_images.zip`; and supports Music / Movies / TV tabs in the Web Review UI.
-- **Built-In Web Review UI & Permanent Blocklist:** Browse curated images from your phone or desktop (`http://<host>:8787`), jump straight to **▶ Now Playing** in JRiver Theater View (music, movies, or TV), click **Reject & Block** to permanently blocklist both URL and `pHash` (immune even to `--force`), delete the file, and immediately rebuild the Rich Data zip. Supports optional built-in **OIDC (SSO)** and/or **local username/password** authentication.
+- **Built-In Web Review UI, Settings & Permanent Blocklist:** Browse curated images from your phone or desktop (`http://<host>:8787`), jump straight to **▶ Now Playing** in JRiver Theater View (music, movies, or TV), trigger manual runs or per-item **↻ Re-curate** with live log output, adjust non-secret curation settings and extra AI prompt rules directly in **⚙ Settings & Run** (persisted in SQLite on top of `.env`), and click **Reject & Block** to permanently blocklist both URL and `pHash` (immune even to `--force`), delete the file, and immediately rebuild the Rich Data zip. Supports optional built-in **OIDC (SSO)** and/or **local username/password** authentication.
 
 ---
 
@@ -127,6 +127,7 @@ Video curation is opt-in (`ENABLE_VIDEO_CURATION=false` by default) so existing 
    docker compose run --rm jriver-artist-curator run --media video
    ```
    - Movies are stored under `_movies/<Title (Year)>/movie_images.zip`, TV series under `_tv/<Series>/series_images.zip` (shared across all episodes), and Music Videos link directly to the matching music artist's `artist_images.zip`.
+   - For a **video-only** setup (Movies & TV Shows without audio/music curation), set `ENABLE_MUSIC_CURATION=false` alongside `ENABLE_VIDEO_CURATION=true`.
 
 ---
 
@@ -136,6 +137,7 @@ While `daemon` mode is running (`ENABLE_WEB_UI=true`, default port `8787`), open
 - **▶ Now Playing:** Queries JRiver MCWS (`JRIVER_PLAYBACK_URL`, falling back to `JRIVER_URL`) and jumps straight to the artist currently playing in Theater View. *(If playback runs on a separate Library Client with MCWS enabled, set `JRIVER_PLAYBACK_URL=http://<client-ip>:52199` in `.env`.)*
 - **Reject & Block:** Permanently adds the image's URL and perceptual `pHash` to SQLite's `blocklist` table (never re-downloaded, even under `--force`), deletes the `.jpg`, and rebuilds `artist_images.zip` immediately in-place.
 - **Blocklist tab:** View or unblock previously rejected entries.
+- **⚙ Settings & Run tab:** Edit non-secret curation settings (music/video toggles, targets, quality thresholds, Ollama vision model picker, multi-line extra music/video prompt rules, free source toggles, and schedule interval) — saved as SQLite overrides on top of `.env` with one-click reset to `.env` defaults. Also lets you launch **▶ Run Curation Now**, **⇄ Sync Rich Data Now**, or per-item **↻ Re-curate** with a live progress and log banner. *(Container paths, ports, API keys, and Web UI/OIDC auth stay in `.env`.)*
 
 ### Optional Web UI Authentication (OIDC & Local Login)
 
