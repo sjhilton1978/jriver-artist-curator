@@ -380,6 +380,8 @@ _HTML_PAGE = """<!DOCTYPE html>
   button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
   button.danger { background: var(--danger); border-color: var(--danger); color: #fff; }
   button.danger:hover { background: var(--danger-hover); }
+  button.danger-outline { background: transparent; border-color: rgba(229, 72, 77, 0.55); color: #ff8e92; }
+  button.danger-outline:hover { background: rgba(229, 72, 77, 0.16); border-color: var(--danger); color: #fff; }
   button.active { border-color: var(--accent); color: var(--accent); }
   .layout { display: flex; flex: 1; min-height: 0; }
   aside { width: 290px; min-width: 240px; background: var(--panel); border-right: 1px solid var(--border);
@@ -608,14 +610,15 @@ async function selectArtist(name, kind = "music") {
   const res = await apiFetch("/api/artists/" + encodeURIComponent(name) + "/images?kind=" + encodeURIComponent(kind));
   const data = await res.json();
   const recurateBtn = `<button class="recurate-btn" data-artist="${esc(data.artist)}" data-kind="${esc(data.media_kind || kind)}">↻ Re-curate</button>`;
+  const resetBtn = `<button class="danger-outline reset-recurate-btn" data-artist="${esc(data.artist)}" data-kind="${esc(data.media_kind || kind)}" data-count="${data.count}">⟲ Reset &amp; Re-curate</button>`;
   if (!data.images.length) {
     pane.innerHTML = `
       <div class="main-head">
         <div><h2>${esc(data.artist)}</h2><span class="sub">0 images saved</span></div>
-        <div>${recurateBtn}</div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">${recurateBtn}</div>
       </div>
       <div class="sub">No images on disk for this item yet. Click <strong>↻ Re-curate</strong> to search again.</div>`;
-    pane.querySelector(".recurate-btn").onclick = e => triggerRecurate(e.currentTarget.dataset.artist, e.currentTarget.dataset.kind);
+    pane.querySelector(".recurate-btn").onclick = e => triggerRecurate(e.currentTarget.dataset.artist, e.currentTarget.dataset.kind, false);
     return;
   }
   pane.innerHTML = `
@@ -624,7 +627,7 @@ async function selectArtist(name, kind = "music") {
         <h2>${esc(data.artist)}</h2>
         <span class="sub">${data.count} image(s) ${data.has_zip ? "• Rich Data zip ready" : ""}</span>
       </div>
-      <div>${recurateBtn}</div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap">${recurateBtn}${resetBtn}</div>
     </div>
     <div class="grid">
       ${data.images.map((img, idx) => `
@@ -655,7 +658,15 @@ async function selectArtist(name, kind = "music") {
     btn.onclick = () => rejectImage(btn.dataset.artist, btn.dataset.filename, btn.dataset.card, btn.dataset.kind);
   });
   const rcBtn = pane.querySelector(".recurate-btn");
-  if (rcBtn) rcBtn.onclick = () => triggerRecurate(rcBtn.dataset.artist, rcBtn.dataset.kind);
+  if (rcBtn) rcBtn.onclick = () => triggerRecurate(rcBtn.dataset.artist, rcBtn.dataset.kind, false);
+  const rstBtn = pane.querySelector(".reset-recurate-btn");
+  if (rstBtn) {
+    rstBtn.onclick = () => {
+      const cnt = rstBtn.dataset.count || "all";
+      if (!confirm(`Delete all ${cnt} saved image(s) for ${rstBtn.dataset.artist} and run a fresh search?\\n\\nPreviously blocklisted images will remain permanently blocked.`)) return;
+      triggerRecurate(rstBtn.dataset.artist, rstBtn.dataset.kind, true);
+    };
+  }
 }
 
 function openLightbox(url) {
@@ -815,8 +826,8 @@ async function triggerJob(payload) {
   jobPollTimer = setTimeout(pollJobStatus, 1500);
 }
 
-function triggerRecurate(artist, kind) {
-  triggerJob({action: "recurate", artist, media_kind: kind, force: true});
+function triggerRecurate(artist, kind, reset = false) {
+  triggerJob({action: "recurate", artist, media_kind: kind, force: true, reset});
 }
 
 const GROUP_TITLES = {
@@ -1425,7 +1436,10 @@ def _make_handler(config: Config, auth: AuthManager, jobs: JobManager):
                         )
                         return
                     started, snap = jobs.trigger_recurate_item(
-                        artist, media_kind=media_kind, force=bool(body.get("force", True))
+                        artist,
+                        media_kind=media_kind,
+                        force=bool(body.get("force", True)),
+                        reset=bool(body.get("reset", False)),
                     )
                 else:
                     self._send_json({"ok": False, "error": f"Unknown action: {action}"}, status=HTTPStatus.BAD_REQUEST)

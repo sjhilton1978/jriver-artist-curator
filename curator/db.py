@@ -649,3 +649,21 @@ class StateDB:
             return deleted
         self.conn.commit()
         return cur.rowcount
+
+    def reset_artist_history(self, artist_name: str) -> None:
+        """Clear non-blocklist candidate history for an artist so a fresh search starts clean."""
+        self.conn.execute("DELETE FROM candidates WHERE artist_name = ?", (artist_name,))
+        self.conn.execute(
+            "UPDATE artists SET last_checked = NULL, saved_count = 0 WHERE name = ?",
+            (artist_name,),
+        )
+        self.conn.commit()
+
+    def reset_video_history(self, item_key: str) -> None:
+        """Clear non-blocklist candidate history for a movie/TV item so a fresh search starts clean."""
+        self.conn.execute("DELETE FROM video_candidates WHERE item_key = ?", (item_key,))
+        self.conn.execute(
+            "UPDATE video_items SET last_checked = NULL, saved_count = 0 WHERE item_key = ?",
+            (item_key,),
+        )
+        self.conn.commit()

@@ -196,13 +196,20 @@ class JobManager:
         return self.start_background("sync_rich_data", desc, _task)
 
     def trigger_recurate_item(
-        self, name: str, media_kind: str = "music", *, force: bool = True
+        self,
+        name: str,
+        media_kind: str = "music",
+        *,
+        force: bool = True,
+        reset: bool = False,
     ) -> tuple[bool, dict[str, Any]]:
-        desc = f"Re-curating {name}"
+        desc = f"Resetting & re-curating {name}" if reset else f"Re-curating {name}"
 
         def _task(cfg: Config) -> RunStats:
             pipeline = CurationPipeline(cfg)
             try:
+                if reset:
+                    pipeline.reset_item(name, media_kind=media_kind)
                 if media_kind in {"movie", "tv"}:
                     return pipeline.recurate_video_item(
                         name, media_kind, force=force, dry_run=False

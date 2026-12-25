@@ -732,3 +732,43 @@ def test_job_manager_single_active_job_and_logs(tmp_path: Path) -> None:
     assert final["result"]["images_saved"] == 3
     assert any("Job running test line" in line for line in final["logs"])
 
+
+def test_reset_item_clears_images_and_preserves_blocklist(tmp_path: Path) -> None:
+    cfg = Config(
+        output_dir=tmp_path / "output",
+        state_db=tmp_path / "state" / "curator.db",
+        enable_ai_curation=False,
+        embed_metadata_tags=False,
+        enable_rich_data_sync=False,
+    )
+    artist_dir = cfg.output_dir / "Reset Band"
+    artist_dir.mkdir(parents=True)
+    (artist_dir / "01_fanarttv.jpg").write_bytes(_make_jpeg_bytes(1920, 1080, pattern=0))
+    (artist_dir / "02_wikimedia.jpg").write_bytes(_make_jpeg_bytes(1920, 1080, pattern=1))
+    build_artist_rich_data_zip(artist_dir, cfg.rich_data_zip_name)
+
+    pipeline = CurationPipeline(cfg)
+    try:
+        pipeline.db.upsert_artist("Reset Band", "Reset Band", saved_count=2, mark_checked=True)
+        pipeline.db.record_candidate(
+            url="https://example.test/old.jpg",
+            artist_name="Reset Band",
+            source="fanart.tv",
+            status="saved",
+            local_path=str(artist_dir / "01_fanarttv.jpg"),
+        )
+        pipeline.db.add_to_blocklist(
+            "Reset Band", url="https://example.test/blocked.jpg", phash="abcd1234"
+        )
+
+        deleted = pipeline.reset_item("Reset Band", media_kind="music")
+        assert deleted == 2
+        assert list(artist_dir.glob("*.jpg")) == []
+        assert pipeline.db.has_seen_url("https://example.test/old.jpg") is False
+        rec = pipeline.db.get_artist("Reset Band")
+        assert rec is not None and rec.saved_count == 0 and rec.last_checked is None
+        # Permanent blocklist MUST remain intact
+        assert pipeline.db.is_url_blocked("https://example.test/blocked.jpg") is True
+    finally:
+        pipeline.close()
+

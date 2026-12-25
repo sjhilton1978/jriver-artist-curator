@@ -250,6 +250,51 @@ class CurationPipeline:
             )
         return stats
 
+    def reset_item(self, name: str, media_kind: str = "music") -> int:
+        """Delete all saved images for an item and clear candidate history (preserving blocklist)."""
+        folder_name = sanitize_folder_name(name)
+        if media_kind == "movie":
+            item_dir = (self.config.output_dir / self.config.video_movies_subdir / folder_name).resolve()
+            zip_name = self.config.movie_zip_name
+            db_key = f"movie:{name}"
+        elif media_kind == "tv":
+            item_dir = (self.config.output_dir / self.config.video_tv_subdir / folder_name).resolve()
+            zip_name = self.config.tv_zip_name
+            db_key = f"tv:{name}"
+        else:
+            item_dir = (self.config.output_dir / folder_name).resolve()
+            zip_name = self.config.rich_data_zip_name
+            db_key = name
+
+        root = self.config.output_dir.resolve()
+        if root not in item_dir.parents:
+            raise ValueError(f"Refusing to reset path outside output_dir: {item_dir}")
+
+        deleted = 0
+        for img_path in list_artist_image_files(item_dir):
+            try:
+                img_path.unlink()
+                deleted += 1
+            except FileNotFoundError:
+                pass
+
+        # Clear stale zip contents immediately so old images never linger if the fresh search finds 0
+        zip_path = item_dir / zip_name
+        if zip_path.exists():
+            build_artist_rich_data_zip(item_dir, zip_name, allow_empty=True)
+
+        if media_kind in {"movie", "tv"}:
+            self.db.reset_video_history(db_key)
+        else:
+            self.db.reset_artist_history(name)
+
+        logger.info(
+            "[%s] Reset item for fresh curation: deleted %d image(s) (permanent blocklist preserved)",
+            db_key,
+            deleted,
+        )
+        return deleted
+
     def sync_rich_data(
         self,
         *,
