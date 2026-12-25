@@ -11,7 +11,7 @@ from functools import lru_cache
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, unquote, urlencode, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlencode, urlparse
 
 from PIL import Image, ImageDraw
 
@@ -245,10 +245,13 @@ def _list_artist_images(config: Config, artist_name: str, media_kind: str = "mus
     images: list[dict] = []
     for path in files:
         meta = cand_map.get(path.name, {})
+        encoded_rel = "/".join(
+            quote(part, safe="") for part in (*Path(folder_rel).parts, path.name)
+        )
         images.append(
             {
                 "filename": path.name,
-                "url": f"/media/{folder_rel}/{path.name}",
+                "url": f"/media/{encoded_rel}",
                 "source": meta.get("source") or _infer_source_from_name(path.name),
                 "width": meta.get("width"),
                 "height": meta.get("height"),

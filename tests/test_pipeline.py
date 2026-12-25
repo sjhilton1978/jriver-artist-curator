@@ -772,3 +772,23 @@ def test_reset_item_clears_images_and_preserves_blocklist(tmp_path: Path) -> Non
     finally:
         pipeline.close()
 
+
+def test_web_ui_media_url_escapes_hash_and_special_chars(tmp_path: Path) -> None:
+    from urllib.parse import unquote
+    from curator.web_ui import _list_artist_images
+
+    cfg = Config(
+        output_dir=tmp_path / "output",
+        state_db=tmp_path / "state" / "curator.db",
+    )
+    artist_dir = cfg.output_dir / "#1 Dads"
+    artist_dir.mkdir(parents=True)
+    (artist_dir / "01_deezer.jpg").write_bytes(_make_jpeg_bytes(1000, 1000, pattern=0))
+
+    listing = _list_artist_images(cfg, "#1 Dads", media_kind="music")
+    assert listing["count"] == 1
+    url = listing["images"][0]["url"]
+    assert url == "/media/%231%20Dads/01_deezer.jpg"
+    assert "#" not in url
+    assert unquote(url[len("/media/"):]) == "#1 Dads/01_deezer.jpg"
+
