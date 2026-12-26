@@ -792,3 +792,74 @@ def test_web_ui_media_url_escapes_hash_and_special_chars(tmp_path: Path) -> None
     assert "#" not in url
     assert unquote(url[len("/media/"):]) == "#1 Dads/01_deezer.jpg"
 
+
+def test_rich_data_merges_combined_zip_cascade_and_suggestions(tmp_path: Path) -> None:
+    import zipfile
+    from curator.merges import build_item_rich_data_zip, suggest_merges_for_item
+
+    cfg = Config(
+        output_dir=tmp_path / "output",
+        state_db=tmp_path / "state" / "curator.db",
+        enable_ai_curation=False,
+        embed_metadata_tags=False,
+        enable_rich_data_sync=False,
+    )
+    jb_dir = cfg.output_dir / "Julien Baker"
+    tr_dir = cfg.output_dir / "Torres"
+    jb_dir.mkdir(parents=True)
+    tr_dir.mkdir(parents=True)
+    (jb_dir / "01_fanarttv.jpg").write_bytes(_make_jpeg_bytes(1920, 1080, pattern=0))
+    (jb_dir / "02_wikimedia.jpg").write_bytes(_make_jpeg_bytes(1920, 1080, pattern=1))
+    (tr_dir / "01_fanarttv.jpg").write_bytes(_make_jpeg_bytes(1920, 1080, pattern=2))
+
+    db = StateDB(cfg.state_db)
+    try:
+        saved = db.set_merge_sources(
+            "music",
+            "Julien Baker, Torres",
+            [("music", "Julien Baker"), ("music", "Torres"), ("music", "Julien Baker, Torres")],
+        )
+        assert len(saved) == 2
+
+        zip_path, updated, total = build_item_rich_data_zip(
+            cfg, db, "Julien Baker, Torres", "music"
+        )
+        assert zip_path is not None and updated is True and total == 3
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            names = sorted(zf.namelist())
+        assert len(names) == 3
+
+        # Re-building unchanged zip is a no-op
+        _, updated2, total2 = build_item_rich_data_zip(cfg, db, "Julien Baker, Torres", "music")
+        assert updated2 is False and total2 == 3
+    finally:
+        db.close()
+
+    # Rejecting an image on Julien Baker cascades to rebuild Julien Baker, Torres's zip
+    res = reject_artist_image(cfg, "Julien Baker", "02_wikimedia.jpg", media_kind="music")
+    assert res["ok"] is True
+    assert res["dependents_rebuilt"] == 1
+    with zipfile.ZipFile(cfg.output_dir / "Julien Baker, Torres" / cfg.rich_data_zip_name, "r") as zf:
+        assert len(zf.namelist()) == 2
+
+    # Collaboration & cross-category auto-suggestions
+    catalog = [
+        {"media_kind": "music", "name": "Julien Baker", "count": 10},
+        {"media_kind": "music", "name": "Torres", "count": 8},
+        {"media_kind": "music", "name": "Julien Baker, Torres", "count": 0},
+        {"media_kind": "music", "name": "Black Rebel Motorcycle Club", "count": 12},
+        {"media_kind": "movie", "name": "A Hard Day's Night (1964)", "count": 6},
+        {"media_kind": "movie", "name": "A Hard Day's Night (DVD Extra)", "count": 0},
+        {"media_kind": "movie", "name": "Black Rebel Motorcycle Club - Live", "count": 0},
+    ]
+    collab_sugg = suggest_merges_for_item("Julien Baker, Torres", "music", catalog)
+    assert [s["name"] for s in collab_sugg] == ["Julien Baker", "Torres"]
+
+    dvd_sugg = suggest_merges_for_item("A Hard Day's Night (DVD Extra)", "movie", catalog)
+    assert [s["name"] for s in dvd_sugg] == ["A Hard Day's Night (1964)"]
+
+    live_sugg = suggest_merges_for_item("Black Rebel Motorcycle Club - Live", "movie", catalog)
+    assert [(s["media_kind"], s["name"]) for s in live_sugg] == [
+        ("music", "Black Rebel Motorcycle Club")
+    ]
+

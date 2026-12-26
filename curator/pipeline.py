@@ -21,6 +21,12 @@ from .image_ops import (
     scan_existing_artist_images,
 )
 from .jriver import JRiverClient, RichDataSyncResult, discover_artists, join_jriver_path
+from .merges import (
+    build_item_rich_data_zip,
+    count_item_effective_images,
+    rebuild_dependent_zips,
+    resolve_item_paths,
+)
 from .sources import CandidateAggregator, ImageCandidate
 from .video_sources import VideoCandidateAggregator, VideoTarget
 
@@ -278,10 +284,11 @@ class CurationPipeline:
             except FileNotFoundError:
                 pass
 
-        # Clear stale zip contents immediately so old images never linger if the fresh search finds 0
+        # Rebuild zip cleanly (keeping merged sources if any, or emptying stale zip)
         zip_path = item_dir / zip_name
         if zip_path.exists():
-            build_artist_rich_data_zip(item_dir, zip_name, allow_empty=True)
+            build_item_rich_data_zip(self.config, self.db, name, media_kind, allow_empty=True)
+        rebuild_dependent_zips(self.config, self.db, name, media_kind)
 
         if media_kind in {"movie", "tv"}:
             self.db.reset_video_history(db_key)
@@ -294,6 +301,65 @@ class CurationPipeline:
             deleted,
         )
         return deleted
+
+    def sync_single_item_rich_data(self, name: str, media_kind: str = "music") -> dict:
+        """Rebuild an item's Rich Data zip (including merges) and sync to JRiver MCWS if enabled."""
+        item_dir, _, zip_name, _ = resolve_item_paths(self.config, name, media_kind)
+        had_zip = (item_dir / zip_name).exists()
+        zip_path, zip_updated, total_images = build_item_rich_data_zip(
+            self.config, self.db, name, media_kind, allow_empty=had_zip
+        )
+
+        result = {
+            "zip_exists": zip_path is not None and zip_path.exists(),
+            "zip_updated": zip_updated,
+            "total_images": total_images,
+            "mcws_synced": False,
+            "mcws_linked": 0,
+            "mcws_error": "",
+        }
+        if not self.config.enable_rich_data_sync or zip_path is None:
+            return result
+
+        stats = RunStats()
+        try:
+            if media_kind == "music":
+                res = self._sync_artist_rich_data(
+                    name,
+                    stats=stats,
+                    overwrite=self.config.rich_data_overwrite_existing,
+                    dry_run=False,
+                )
+            else:
+                discovered = (
+                    self.jriver.discover_movies()
+                    if media_kind == "movie"
+                    else self.jriver.discover_tv_series()
+                )
+                name_low = name.strip().lower()
+                target = next(
+                    (
+                        t
+                        for t in discovered
+                        if t.display_name.lower() == name_low or t.title.lower() == name_low
+                    ),
+                    None,
+                )
+                if target is None:
+                    result["mcws_error"] = "No matching JRiver video files found to link."
+                    return result
+                res = self._sync_video_rich_data(
+                    target,
+                    stats=stats,
+                    overwrite=self.config.rich_data_overwrite_existing,
+                    dry_run=False,
+                )
+            if res is not None:
+                result["mcws_synced"] = True
+                result["mcws_linked"] = res.tracks_updated
+        except Exception as exc:
+            result["mcws_error"] = str(exc)
+        return result
 
     def sync_rich_data(
         self,
@@ -390,23 +456,28 @@ class CurationPipeline:
         dry_run: bool,
     ) -> RichDataSyncResult | None:
         folder_name = sanitize_folder_name(artist_name)
-        artist_dir = self.config.output_dir / folder_name
-        existing_files = list_artist_image_files(artist_dir)
-        if not existing_files:
+        direct_count, merged_count = count_item_effective_images(
+            self.config, self.db, artist_name, "music"
+        )
+        total_images = direct_count + merged_count
+        if total_images == 0:
             return None
 
         zip_name = self.config.rich_data_zip_name
         if not dry_run:
-            zip_path, was_updated = build_artist_rich_data_zip(artist_dir, zip_name)
+            zip_path, was_updated, total_images = build_item_rich_data_zip(
+                self.config, self.db, artist_name, "music"
+            )
             if zip_path is None:
                 return None
             if was_updated:
                 stats.rich_data_zips_updated += 1
                 logger.info(
-                    "[%s] Updated Rich Data zip %s (%d image(s))",
+                    "[%s] Updated Rich Data zip %s (%d image(s)%s)",
                     artist_name,
                     zip_path.name,
-                    len(existing_files),
+                    total_images,
+                    f", incl. {merged_count} merged" if merged_count else "",
                 )
 
         jriver_zip_path = join_jriver_path(
@@ -734,6 +805,8 @@ class CurationPipeline:
                 saved_count=existing_count + saved_now,
                 mark_checked=True,
             )
+            if saved_now > 0:
+                rebuild_dependent_zips(self.config, self.db, artist_name, "music")
         return True
 
     def _video_paths(self, target: VideoTarget) -> tuple[str, str, str]:
@@ -1058,6 +1131,10 @@ class CurationPipeline:
                 saved_count=existing_count + saved_now,
                 mark_checked=True,
             )
+            if saved_now > 0:
+                rebuild_dependent_zips(
+                    self.config, self.db, target.display_name, target.media_kind
+                )
         return True
 
     def _sync_video_rich_data(
@@ -1069,23 +1146,28 @@ class CurationPipeline:
         dry_run: bool,
     ) -> RichDataSyncResult | None:
         subdir, safe_folder, zip_name = self._video_paths(target)
-        item_dir = self.config.output_dir / subdir / safe_folder
-        existing_files = list_artist_image_files(item_dir)
-        if not existing_files:
+        direct_count, merged_count = count_item_effective_images(
+            self.config, self.db, target.display_name, target.media_kind
+        )
+        total_images = direct_count + merged_count
+        if total_images == 0:
             return None
 
         if not dry_run:
-            zip_path, was_updated = build_artist_rich_data_zip(item_dir, zip_name)
+            zip_path, was_updated, total_images = build_item_rich_data_zip(
+                self.config, self.db, target.display_name, target.media_kind
+            )
             if zip_path is None:
                 return None
             if was_updated:
                 stats.rich_data_zips_updated += 1
                 logger.info(
-                    "[%s:%s] Updated Rich Data zip %s (%d image(s))",
+                    "[%s:%s] Updated Rich Data zip %s (%d image(s)%s)",
                     target.media_kind,
                     target.display_name,
                     zip_path.name,
-                    len(existing_files),
+                    total_images,
+                    f", incl. {merged_count} merged" if merged_count else "",
                 )
 
         jriver_zip_path = join_jriver_path(
@@ -1138,12 +1220,15 @@ class CurationPipeline:
         zip_name = self.config.rich_data_zip_name
         for artist_name, tracks in items:
             folder_name = sanitize_folder_name(artist_name)
-            artist_dir = self.config.output_dir / folder_name
-            existing_files = list_artist_image_files(artist_dir)
-            if not existing_files:
+            direct_count, merged_count = count_item_effective_images(
+                self.config, self.db, artist_name, "music"
+            )
+            if direct_count + merged_count == 0:
                 continue
             if not dry_run:
-                zip_path, was_updated = build_artist_rich_data_zip(artist_dir, zip_name)
+                zip_path, was_updated, _ = build_item_rich_data_zip(
+                    self.config, self.db, artist_name, "music"
+                )
                 if zip_path is None:
                     continue
                 if was_updated:

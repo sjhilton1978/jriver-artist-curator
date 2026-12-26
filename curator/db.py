@@ -132,6 +132,18 @@ class StateDB:
                 value TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS rich_data_merges (
+                target_kind TEXT NOT NULL,
+                target_name TEXT NOT NULL,
+                source_kind TEXT NOT NULL,
+                source_name TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (target_kind, target_name, source_kind, source_name)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_merges_source
+                ON rich_data_merges(source_kind, source_name);
             """
         )
         self.conn.commit()
@@ -667,3 +679,80 @@ class StateDB:
             (item_key,),
         )
         self.conn.commit()
+
+    # --- Rich Data Merges ---
+
+    def get_merge_sources(self, target_kind: str, target_name: str) -> list[dict[str, str]]:
+        rows = self.conn.execute(
+            """
+            SELECT source_kind, source_name
+            FROM rich_data_merges
+            WHERE target_kind = ? AND target_name = ?
+            ORDER BY source_kind, LOWER(source_name)
+            """,
+            (target_kind, target_name),
+        ).fetchall()
+        return [{"media_kind": str(r["source_kind"]), "name": str(r["source_name"])} for r in rows]
+
+    def set_merge_sources(
+        self,
+        target_kind: str,
+        target_name: str,
+        sources: list[tuple[str, str]],
+    ) -> list[dict[str, str]]:
+        now = _utc_now()
+        self.conn.execute(
+            "DELETE FROM rich_data_merges WHERE target_kind = ? AND target_name = ?",
+            (target_kind, target_name),
+        )
+        seen: set[tuple[str, str]] = set()
+        for src_kind, src_name in sources:
+            sk = src_kind.strip().lower()
+            sn = src_name.strip()
+            if not sn or sk not in {"music", "movie", "tv"}:
+                continue
+            if sk == target_kind and sn.lower() == target_name.strip().lower():
+                continue
+            key = (sk, sn)
+            if key in seen:
+                continue
+            seen.add(key)
+            self.conn.execute(
+                """
+                INSERT INTO rich_data_merges (
+                    target_kind, target_name, source_kind, source_name, created_at
+                )
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (target_kind, target_name, sk, sn, now),
+            )
+        self.conn.commit()
+        return self.get_merge_sources(target_kind, target_name)
+
+    def get_merge_dependents(self, source_kind: str, source_name: str) -> list[dict[str, str]]:
+        rows = self.conn.execute(
+            """
+            SELECT target_kind, target_name
+            FROM rich_data_merges
+            WHERE source_kind = ? AND source_name = ?
+            ORDER BY target_kind, LOWER(target_name)
+            """,
+            (source_kind, source_name),
+        ).fetchall()
+        return [{"media_kind": str(r["target_kind"]), "name": str(r["target_name"])} for r in rows]
+
+    def list_all_merges(self) -> dict[tuple[str, str], list[dict[str, str]]]:
+        rows = self.conn.execute(
+            """
+            SELECT target_kind, target_name, source_kind, source_name
+            FROM rich_data_merges
+            ORDER BY target_kind, LOWER(target_name), source_kind, LOWER(source_name)
+            """
+        ).fetchall()
+        grouped: dict[tuple[str, str], list[dict[str, str]]] = {}
+        for r in rows:
+            key = (str(r["target_kind"]), str(r["target_name"]))
+            grouped.setdefault(key, []).append(
+                {"media_kind": str(r["source_kind"]), "name": str(r["source_name"])}
+            )
+        return grouped

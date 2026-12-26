@@ -200,22 +200,45 @@ def save_curated_jpeg(
 
 
 def build_artist_rich_data_zip(
-    artist_dir: Path, zip_name: str, *, allow_empty: bool = False
+    artist_dir: Path,
+    zip_name: str,
+    *,
+    allow_empty: bool = False,
+    extra_sources: list[tuple[str, Path]] | None = None,
 ) -> tuple[Path | None, bool]:
-    """Create or update an uncompressed (ZIP_STORED) archive of all images in artist_dir.
+    """Create or update an uncompressed (ZIP_STORED) archive of images in artist_dir
+    plus any optional merged source directories.
 
     Returns (zip_path_or_none, was_updated). Skips rewriting if existing zip already matches
-    the exact set of image filenames and byte sizes on disk.
+    the exact set of archive filenames and byte sizes on disk.
     """
-    if not artist_dir.exists() or not artist_dir.is_dir():
+    entries: list[tuple[str, Path]] = []
+    if artist_dir.exists() and artist_dir.is_dir():
+        for p in list_artist_image_files(artist_dir):
+            entries.append((p.name, p))
+
+    used_names = {arc for arc, _ in entries}
+    for label, src_dir in extra_sources or []:
+        if not src_dir.exists() or not src_dir.is_dir():
+            continue
+        slug = re.sub(r"[^a-z0-9]+", "_", label.lower()).strip("_")[:36] or "src"
+        for p in list_artist_image_files(src_dir):
+            arc = f"merged_{slug}_{p.name}"
+            if arc in used_names:
+                idx = 2
+                stem, suf = Path(arc).stem, Path(arc).suffix
+                while f"{stem}_{idx}{suf}" in used_names:
+                    idx += 1
+                arc = f"{stem}_{idx}{suf}"
+            used_names.add(arc)
+            entries.append((arc, p))
+
+    if not entries and not allow_empty:
         return None, False
 
-    images = list_artist_image_files(artist_dir)
-    if not images and not allow_empty:
-        return None, False
-
+    artist_dir.mkdir(parents=True, exist_ok=True)
     zip_path = artist_dir / zip_name
-    desired_manifest = [(p.name, p.stat().st_size) for p in images]
+    desired_manifest = [(arc, p.stat().st_size) for arc, p in entries]
 
     if zip_path.exists():
         try:
@@ -230,8 +253,8 @@ def build_artist_rich_data_zip(
 
     tmp_zip = artist_dir / f".{zip_name}.tmp"
     with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_STORED) as zf:
-        for img_path in images:
-            zf.write(img_path, arcname=img_path.name)
+        for arc, img_path in entries:
+            zf.write(img_path, arcname=arc)
     tmp_zip.replace(zip_path)
     return zip_path, True
 

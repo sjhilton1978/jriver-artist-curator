@@ -19,13 +19,20 @@ from .ai_curator import OllamaCurator
 from .config import Config
 from .db import StateDB
 from .image_ops import (
-    build_artist_rich_data_zip,
     compute_file_phash,
     list_artist_image_files,
     sanitize_folder_name,
 )
 from .jobs import JobManager
 from .jriver import JRiverClient
+from .merges import (
+    build_item_rich_data_zip,
+    get_resolved_merge_sources,
+    rebuild_dependent_zips,
+    resolve_item_paths,
+    suggest_merges_for_item,
+)
+from .pipeline import CurationPipeline
 from .settings_store import (
     get_settings_payload,
     load_effective_config,
@@ -41,29 +48,7 @@ def _resolve_media_dir(
     config: Config, item_name: str, media_kind: str = "music"
 ) -> tuple[Path, str, str, str]:
     """Return (dir_path, folder_rel, zip_name, db_key) for music, movie, or tv."""
-    folder_name = sanitize_folder_name(item_name)
-    if media_kind == "movie":
-        subdir = config.video_movies_subdir
-        return (
-            config.output_dir / subdir / folder_name,
-            f"{subdir}/{folder_name}",
-            config.movie_zip_name,
-            f"movie:{item_name}",
-        )
-    if media_kind == "tv":
-        subdir = config.video_tv_subdir
-        return (
-            config.output_dir / subdir / folder_name,
-            f"{subdir}/{folder_name}",
-            config.tv_zip_name,
-            f"tv:{item_name}",
-        )
-    return (
-        config.output_dir / folder_name,
-        folder_name,
-        config.rich_data_zip_name,
-        item_name,
-    )
+    return resolve_item_paths(config, item_name, media_kind)
 
 
 def reject_artist_image(
@@ -128,24 +113,25 @@ def reject_artist_image(
                 saved_count=remaining_count,
                 mark_checked=False,
             )
+        zip_path = item_dir / zip_name
+        zip_updated = False
+        if zip_path.exists() or config.enable_rich_data_sync:
+            _, zip_updated, _ = build_item_rich_data_zip(
+                config, db, artist_name, media_kind, allow_empty=zip_path.exists()
+            )
+        dependents_rebuilt = rebuild_dependent_zips(config, db, artist_name, media_kind)
     finally:
         db.close()
 
-    zip_path = item_dir / zip_name
-    zip_updated = False
-    if zip_path.exists() or config.enable_rich_data_sync:
-        _, zip_updated = build_artist_rich_data_zip(
-            item_dir, zip_name, allow_empty=zip_path.exists()
-        )
-
     logger.info(
-        "[%s] User rejected & blocklisted %s (id=%d, phash=%s, remaining=%d, zip_updated=%s)",
+        "[%s] User rejected & blocklisted %s (id=%d, phash=%s, remaining=%d, zip_updated=%s, dependents_rebuilt=%d)",
         db_key,
         filename,
         block_id,
         phash,
         remaining_count,
         zip_updated,
+        dependents_rebuilt,
     )
     return {
         "ok": True,
@@ -155,6 +141,7 @@ def reject_artist_image(
         "blocklist_id": block_id,
         "remaining": remaining_count,
         "zip_updated": zip_updated,
+        "dependents_rebuilt": dependents_rebuilt,
     }
 
 
@@ -163,6 +150,7 @@ def _list_all_artists(config: Config) -> list[dict]:
     try:
         db_records = db.list_artists()
         video_records = db.list_video_items()
+        all_merges = db.list_all_merges()
     finally:
         db.close()
 
@@ -225,7 +213,22 @@ def _list_all_artists(config: Config) -> list[dict]:
                         "has_zip": (entry / zip_name).is_file(),
                     }
 
-    return sorted(items.values(), key=lambda item: (item["media_kind"], item["name"].lower()))
+    result_list = sorted(items.values(), key=lambda item: (item["media_kind"], item["name"].lower()))
+    count_by_key = {
+        (item["media_kind"], item["name"].lower()): item["count"] for item in result_list
+    }
+    for item in result_list:
+        sources = all_merges.get((item["media_kind"], item["name"]), [])
+        item["merged_sources"] = len(sources)
+        item["merged_images"] = sum(
+            count_by_key.get((s["media_kind"], s["name"].lower()), 0) for s in sources
+        )
+    return result_list
+
+
+def _encode_media_url(folder_rel: str, filename: str) -> str:
+    encoded_rel = "/".join(quote(part, safe="") for part in (*Path(folder_rel).parts, filename))
+    return f"/media/{encoded_rel}"
 
 
 def _list_artist_images(config: Config, artist_name: str, media_kind: str = "music") -> dict:
@@ -239,19 +242,17 @@ def _list_artist_images(config: Config, artist_name: str, media_kind: str = "mus
             if media_kind in {"movie", "tv"}
             else db.get_artist_candidates_by_filename(artist_name)
         )
+        merge_sources = get_resolved_merge_sources(config, db, artist_name, media_kind)
     finally:
         db.close()
 
     images: list[dict] = []
     for path in files:
         meta = cand_map.get(path.name, {})
-        encoded_rel = "/".join(
-            quote(part, safe="") for part in (*Path(folder_rel).parts, path.name)
-        )
         images.append(
             {
                 "filename": path.name,
-                "url": f"/media/{encoded_rel}",
+                "url": _encode_media_url(folder_rel, path.name),
                 "source": meta.get("source") or _infer_source_from_name(path.name),
                 "width": meta.get("width"),
                 "height": meta.get("height"),
@@ -261,13 +262,43 @@ def _list_artist_images(config: Config, artist_name: str, media_kind: str = "mus
             }
         )
 
+    merges_out: list[dict] = []
+    merged_images: list[dict] = []
+    for src in merge_sources:
+        merges_out.append(
+            {
+                "media_kind": src["media_kind"],
+                "name": src["name"],
+                "count": src["count"],
+            }
+        )
+        for sp in list_artist_image_files(src["dir"]):
+            merged_images.append(
+                {
+                    "filename": sp.name,
+                    "url": _encode_media_url(src["folder_rel"], sp.name),
+                    "from_name": src["name"],
+                    "from_kind": src["media_kind"],
+                    "size_kb": round(sp.stat().st_size / 1024),
+                }
+            )
+
+    all_items = _list_all_artists(config)
+    suggestions = suggest_merges_for_item(
+        artist_name, media_kind, all_items, existing_merges=merges_out
+    )
+
     return {
         "artist": artist_name,
         "media_kind": media_kind,
         "folder": folder_rel,
         "count": len(images),
+        "merged_count": len(merged_images),
         "has_zip": (item_dir / zip_name).is_file(),
         "images": images,
+        "merges": merges_out,
+        "merged_images": merged_images,
+        "suggestions": suggestions,
     }
 
 
@@ -469,6 +500,28 @@ _HTML_PAGE = """<!DOCTYPE html>
   .model-chip { font-size: 11px; padding: 2px 7px; border-radius: 6px; background: var(--bg);
                 border: 1px solid var(--border); color: var(--muted); cursor: pointer; }
   .model-chip:hover { border-color: var(--accent); color: var(--text); }
+  .merge-banner { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+                  gap: 10px; background: rgba(76, 141, 255, 0.10); border: 1px solid rgba(76, 141, 255, 0.35);
+                  border-radius: 9px; padding: 10px 12px; margin-bottom: 14px; font-size: 13px; }
+  .merge-chips { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  .merge-chip { display: inline-flex; align-items: center; gap: 6px; background: var(--card);
+                border: 1px solid var(--border); border-radius: 999px; padding: 3px 10px; font-size: 12px; }
+  .merge-chip .jump { cursor: pointer; color: #9ec0ff; }
+  .merge-chip .jump:hover { text-decoration: underline; }
+  .merge-chip .rm { background: none; border: none; color: var(--muted); padding: 0 2px; font-size: 13px; cursor: pointer; }
+  .merge-chip .rm:hover { color: var(--danger); }
+  .suggest-banner { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+                    gap: 10px; background: rgba(48, 164, 108, 0.11); border: 1px solid rgba(48, 164, 108, 0.38);
+                    border-radius: 9px; padding: 10px 12px; margin-bottom: 14px; font-size: 13px; }
+  .merge-picker { background: var(--panel); border: 1px solid var(--accent); border-radius: 10px;
+                  padding: 14px; margin-bottom: 16px; }
+  .merge-picker-list { max-height: 250px; overflow-y: auto; border: 1px solid var(--border);
+                       border-radius: 8px; background: var(--bg); margin: 10px 0; padding: 6px; }
+  .merge-opt { display: flex; align-items: center; justify-content: space-between; gap: 8px;
+               padding: 6px 8px; border-radius: 6px; font-size: 13px; cursor: pointer; }
+  .merge-opt:hover { background: var(--card); }
+  .section-title { margin: 20px 0 10px 0; font-size: 15px; font-weight: 600; color: var(--muted); }
+  .badge.merged { color: #8ab6ff; border: 1px solid rgba(76, 141, 255, 0.35); }
   @media (max-width: 780px) {
     .layout { flex-direction: column; }
     aside { width: 100%; max-height: 36vh; border-right: none; border-bottom: 1px solid var(--border); }
@@ -587,19 +640,154 @@ function renderSidebar() {
   const filtered = allArtists.filter(a => {
     if ((a.media_kind || "music") !== activeKind) return false;
     if (q && !a.name.toLowerCase().includes(q)) return false;
-    if (activeFilter === "sparse") return a.count > 0 && a.count < 5;
-    if (activeFilter === "zero") return a.count === 0;
+    const total = a.count + (a.merged_images || 0);
+    if (activeFilter === "sparse") return total > 0 && total < 5;
+    if (activeFilter === "zero") return total === 0;
     return true;
   });
-  ul.innerHTML = filtered.map(a => `
-    <li class="${a.name === selectedArtist && (a.media_kind || "music") === selectedKind ? "selected" : ""}" data-artist="${esc(a.name)}" data-kind="${esc(a.media_kind || "music")}">
-      <span>${esc(a.name)}</span>
-      <span class="badge ${a.count === 0 ? "zero" : ""}">${a.count}</span>
-    </li>
-  `).join("");
+  ul.innerHTML = filtered.map(a => {
+    const mergedImg = a.merged_images || 0;
+    const isMerged = (a.merged_sources || 0) > 0;
+    const total = a.count + mergedImg;
+    const badgeText = isMerged ? `${a.count}+${mergedImg} ⇄` : `${a.count}`;
+    const badgeCls = total === 0 ? "zero" : (isMerged ? "merged" : "");
+    return `
+      <li class="${a.name === selectedArtist && (a.media_kind || "music") === selectedKind ? "selected" : ""}" data-artist="${esc(a.name)}" data-kind="${esc(a.media_kind || "music")}">
+        <span>${esc(a.name)}</span>
+        <span class="badge ${badgeCls}">${badgeText}</span>
+      </li>
+    `;
+  }).join("");
   ul.querySelectorAll("li").forEach(li => {
     li.onclick = () => selectArtist(li.dataset.artist, li.dataset.kind);
   });
+}
+
+function kindLabel(k) {
+  return k === "movie" ? "Movie" : (k === "tv" ? "TV" : "Music");
+}
+
+async function saveMerges(targetName, targetKind, sources) {
+  toast("Updating merged Rich Data...");
+  const res = await apiFetch("/api/merges", {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({target_name: targetName, target_kind: targetKind, sources}),
+  });
+  const out = await res.json();
+  if (!res.ok || !out.ok) {
+    toast("Merge update failed: " + (out.error || res.status));
+    return;
+  }
+  const bits = [`${out.total_images} image(s) in Rich Data`];
+  if (out.mcws_synced) bits.push(`linked ${out.mcws_linked} track(s) in JRiver`);
+  else if (out.mcws_error) bits.push(`MCWS note: ${out.mcws_error}`);
+  toast("Saved merge: " + bits.join(" · "));
+  await loadArtists();
+  selectArtist(targetName, targetKind);
+}
+
+function openMergePicker(data) {
+  const host = document.getElementById("mergePickerHost");
+  if (!host) return;
+  if (host.innerHTML.trim()) {
+    host.innerHTML = "";
+    return;
+  }
+  const targetName = data.artist;
+  const targetKind = data.media_kind || "music";
+  const selectedKeys = new Set((data.merges || []).map(m => `${m.media_kind}::${m.name.toLowerCase()}`));
+  let pickerKind = "all";
+
+  host.innerHTML = `
+    <div class="merge-picker">
+      <div class="setting-head" style="margin-bottom:8px">
+        <strong>Merge Rich Data into ${esc(targetName)}</strong>
+        <span class="sub">Selected items' images are bundled into this item's Rich Data zip automatically.</span>
+      </div>
+      <div class="run-row">
+        <input id="mergeSearch" type="search" placeholder="Search music artists, movies, or TV shows..." style="flex:1;min-width:200px" />
+        <div class="filter-row" id="mergeKindRow" style="flex:0 0 auto">
+          <button type="button" data-mk="all" class="active">All</button>
+          <button type="button" data-mk="music">Music</button>
+          <button type="button" data-mk="movie">Movies</button>
+          <button type="button" data-mk="tv">TV</button>
+        </div>
+      </div>
+      <div id="mergePickerList" class="merge-picker-list"></div>
+      <div style="display:flex;gap:8px;justify-content:flex-end">
+        <button type="button" id="cancelMergeBtn">Cancel</button>
+        <button type="button" id="saveMergeBtn" class="primary">Save &amp; Sync Rich Data</button>
+      </div>
+    </div>`;
+
+  function renderPickerList() {
+    const q = document.getElementById("mergeSearch").value.trim().toLowerCase();
+    const listEl = document.getElementById("mergePickerList");
+    const candidates = allArtists
+      .filter(a => {
+        const ak = a.media_kind || "music";
+        if (ak === targetKind && a.name.toLowerCase() === targetName.toLowerCase()) return false;
+        if (pickerKind !== "all" && ak !== pickerKind) return false;
+        if (q && !a.name.toLowerCase().includes(q)) return false;
+        return true;
+      })
+      .sort((a, b) => {
+        const ka = `${a.media_kind || "music"}::${a.name.toLowerCase()}`;
+        const kb = `${b.media_kind || "music"}::${b.name.toLowerCase()}`;
+        const sa = selectedKeys.has(ka) ? 0 : 1;
+        const sb = selectedKeys.has(kb) ? 0 : 1;
+        if (sa !== sb) return sa - sb;
+        return a.name.localeCompare(b.name);
+      });
+
+    listEl.innerHTML = candidates.slice(0, 250).map(a => {
+      const ak = a.media_kind || "music";
+      const k = `${ak}::${a.name.toLowerCase()}`;
+      const checked = selectedKeys.has(k) ? "checked" : "";
+      return `
+        <label class="merge-opt">
+          <span class="chk-row">
+            <input type="checkbox" data-mname="${esc(a.name)}" data-mkind="${esc(ak)}" ${checked} />
+            <span class="pill">${esc(kindLabel(ak))}</span>
+            <span>${esc(a.name)}</span>
+          </span>
+          <span class="badge ${a.count === 0 ? "zero" : ""}">${a.count}</span>
+        </label>`;
+    }).join("") || `<div class="sub" style="padding:8px">No matching items.</div>`;
+
+    listEl.querySelectorAll('input[type="checkbox"]').forEach(cb => {
+      cb.onchange = () => {
+        const k = `${cb.dataset.mkind}::${cb.dataset.mname.toLowerCase()}`;
+        if (cb.checked) selectedKeys.add(k);
+        else selectedKeys.delete(k);
+      };
+    });
+  }
+
+  document.getElementById("mergeSearch").addEventListener("input", renderPickerList);
+  host.querySelectorAll("#mergeKindRow button").forEach(b => {
+    b.onclick = () => {
+      host.querySelectorAll("#mergeKindRow button").forEach(x => x.classList.remove("active"));
+      b.classList.add("active");
+      pickerKind = b.dataset.mk;
+      renderPickerList();
+    };
+  });
+  document.getElementById("cancelMergeBtn").onclick = () => { host.innerHTML = ""; };
+  document.getElementById("saveMergeBtn").onclick = () => {
+    const byKey = new Map(allArtists.map(a => [`${a.media_kind || "music"}::${a.name.toLowerCase()}`, {name: a.name, media_kind: a.media_kind || "music"}]));
+    for (const m of (data.merges || [])) {
+      const mk = `${m.media_kind}::${m.name.toLowerCase()}`;
+      if (!byKey.has(mk)) byKey.set(mk, {name: m.name, media_kind: m.media_kind});
+    }
+    const sources = [];
+    for (const k of selectedKeys) {
+      if (byKey.has(k)) sources.push(byKey.get(k));
+    }
+    saveMerges(targetName, targetKind, sources);
+  };
+  renderPickerList();
 }
 
 async function selectArtist(name, kind = "music") {
@@ -612,54 +800,132 @@ async function selectArtist(name, kind = "music") {
   pane.innerHTML = `<div class="sub">Loading ${esc(name)}...</div>`;
   const res = await apiFetch("/api/artists/" + encodeURIComponent(name) + "/images?kind=" + encodeURIComponent(kind));
   const data = await res.json();
-  const recurateBtn = `<button class="recurate-btn" data-artist="${esc(data.artist)}" data-kind="${esc(data.media_kind || kind)}">↻ Re-curate</button>`;
-  const resetBtn = `<button class="danger-outline reset-recurate-btn" data-artist="${esc(data.artist)}" data-kind="${esc(data.media_kind || kind)}" data-count="${data.count}">⟲ Reset &amp; Re-curate</button>`;
-  if (!data.images.length) {
-    pane.innerHTML = `
-      <div class="main-head">
-        <div><h2>${esc(data.artist)}</h2><span class="sub">0 images saved</span></div>
-        <div style="display:flex;gap:8px;flex-wrap:wrap">${recurateBtn}</div>
-      </div>
-      <div class="sub">No images on disk for this item yet. Click <strong>↻ Re-curate</strong> to search again.</div>`;
-    pane.querySelector(".recurate-btn").onclick = e => triggerRecurate(e.currentTarget.dataset.artist, e.currentTarget.dataset.kind, false);
-    return;
-  }
+  const itemKind = data.media_kind || kind;
+  const recurateBtn = `<button class="recurate-btn" data-artist="${esc(data.artist)}" data-kind="${esc(itemKind)}">↻ Re-curate</button>`;
+  const mergeBtn = `<button class="merge-btn">⇄ Merge Rich Data${data.merges?.length ? ` (${data.merges.length})` : ""}</button>`;
+  const resetBtn = data.images.length
+    ? `<button class="danger-outline reset-recurate-btn" data-artist="${esc(data.artist)}" data-kind="${esc(itemKind)}" data-count="${data.count}">⟲ Reset &amp; Re-curate</button>`
+    : "";
+
+  const countDesc = data.merged_count
+    ? `${data.count} direct + ${data.merged_count} merged image(s)`
+    : `${data.count} image(s)`;
+
+  const suggestHtml = (data.suggestions && data.suggestions.length)
+    ? `<div class="suggest-banner">
+         <div><strong>Suggested Rich Data merge:</strong> ${data.suggestions.map(s => `${esc(s.name)} <span class="sub">(${esc(kindLabel(s.media_kind))}, ${s.count})</span>`).join(", ")}</div>
+         <button id="applySuggestBtn" class="primary">Apply Suggestion</button>
+       </div>`
+    : "";
+
+  const mergesHtml = (data.merges && data.merges.length)
+    ? `<div class="merge-banner">
+         <div class="merge-chips">
+           <span class="sub">Merged from:</span>
+           ${data.merges.map(m => `
+             <span class="merge-chip">
+               <span class="pill">${esc(kindLabel(m.media_kind))}</span>
+               <span class="jump" data-jname="${esc(m.name)}" data-jkind="${esc(m.media_kind)}">${esc(m.name)} (${m.count})</span>
+               <button type="button" class="rm" title="Remove merge" data-rname="${esc(m.name)}" data-rkind="${esc(m.media_kind)}">×</button>
+             </span>
+           `).join("")}
+         </div>
+       </div>`
+    : "";
+
+  const directGrid = data.images.length
+    ? `<div class="grid">
+        ${data.images.map((img, idx) => `
+          <div class="card" id="card-${idx}">
+            <div class="thumb-wrap" data-url="${esc(img.url)}">
+              <img loading="lazy" src="${esc(img.url)}?t=${Date.now()}" alt="${esc(img.filename)}" />
+            </div>
+            <div class="card-body">
+              <div class="meta-row">
+                <span class="pill">${esc(img.source)}</span>
+                ${img.ai_score ? `<span class="pill">AI ${img.ai_score}/10</span>` : ""}
+                ${img.width && img.height ? `<span>${img.width}×${img.height}</span>` : ""}
+                <span>${img.size_kb} KB</span>
+              </div>
+              ${img.reason ? `<div class="reason">${esc(img.reason)}</div>` : ""}
+              <div class="card-foot">
+                <span class="fname" title="${esc(img.filename)}">${esc(img.filename)}</span>
+                <button class="danger reject-btn" data-card="card-${idx}" data-kind="${esc(itemKind)}" data-artist="${esc(data.artist)}" data-filename="${esc(img.filename)}">Reject &amp; Block</button>
+              </div>
+            </div>
+          </div>
+        `).join("")}
+      </div>`
+    : (data.merged_images?.length
+        ? `<div class="sub">No direct images saved for this item — using ${data.merged_images.length} merged image(s) below in Rich Data.</div>`
+        : `<div class="sub">No images on disk for this item yet. Click <strong>↻ Re-curate</strong> or <strong>⇄ Merge Rich Data</strong> to combine from existing items.</div>`);
+
+  const mergedGrid = (data.merged_images && data.merged_images.length)
+    ? `<div class="section-title">Included via Rich Data Merge (${data.merged_images.length})</div>
+       <div class="grid">
+         ${data.merged_images.map(img => `
+           <div class="card">
+             <div class="thumb-wrap" data-url="${esc(img.url)}">
+               <img loading="lazy" src="${esc(img.url)}?t=${Date.now()}" alt="${esc(img.filename)}" />
+             </div>
+             <div class="card-body">
+               <div class="meta-row">
+                 <span class="pill">${esc(kindLabel(img.from_kind))}</span>
+                 <span>${img.size_kb} KB</span>
+               </div>
+               <div class="card-foot">
+                 <span class="fname" title="${esc(img.filename)}">${esc(img.filename)}</span>
+                 <button type="button" class="jump-source-btn" data-jname="${esc(img.from_name)}" data-jkind="${esc(img.from_kind)}">From: ${esc(img.from_name)}</button>
+               </div>
+             </div>
+           </div>
+         `).join("")}
+       </div>`
+    : "";
+
   pane.innerHTML = `
     <div class="main-head">
       <div>
         <h2>${esc(data.artist)}</h2>
-        <span class="sub">${data.count} image(s) ${data.has_zip ? "• Rich Data zip ready" : ""}</span>
+        <span class="sub">${countDesc} ${data.has_zip ? "• Rich Data zip ready" : ""}</span>
       </div>
-      <div style="display:flex;gap:8px;flex-wrap:wrap">${recurateBtn}${resetBtn}</div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap">${recurateBtn}${mergeBtn}${resetBtn}</div>
     </div>
-    <div class="grid">
-      ${data.images.map((img, idx) => `
-        <div class="card" id="card-${idx}">
-          <div class="thumb-wrap" data-url="${esc(img.url)}">
-            <img loading="lazy" src="${esc(img.url)}?t=${Date.now()}" alt="${esc(img.filename)}" />
-          </div>
-          <div class="card-body">
-            <div class="meta-row">
-              <span class="pill">${esc(img.source)}</span>
-              ${img.ai_score ? `<span class="pill">AI ${img.ai_score}/10</span>` : ""}
-              ${img.width && img.height ? `<span>${img.width}×${img.height}</span>` : ""}
-              <span>${img.size_kb} KB</span>
-            </div>
-            ${img.reason ? `<div class="reason">${esc(img.reason)}</div>` : ""}
-            <div class="card-foot">
-              <span class="fname" title="${esc(img.filename)}">${esc(img.filename)}</span>
-              <button class="danger reject-btn" data-card="card-${idx}" data-kind="${esc(data.media_kind || "music")}" data-artist="${esc(data.artist)}" data-filename="${esc(img.filename)}">Reject &amp; Block</button>
-            </div>
-          </div>
-        </div>
-      `).join("")}
-    </div>`;
+    <div id="mergePickerHost"></div>
+    ${suggestHtml}
+    ${mergesHtml}
+    ${directGrid}
+    ${mergedGrid}`;
+
   pane.querySelectorAll(".thumb-wrap").forEach(el => {
     el.onclick = () => openLightbox(el.dataset.url);
   });
   pane.querySelectorAll(".reject-btn").forEach(btn => {
     btn.onclick = () => rejectImage(btn.dataset.artist, btn.dataset.filename, btn.dataset.card, btn.dataset.kind);
   });
+  pane.querySelectorAll(".jump, .jump-source-btn").forEach(el => {
+    el.onclick = () => selectArtist(el.dataset.jname, el.dataset.jkind);
+  });
+  pane.querySelectorAll(".merge-chip .rm").forEach(btn => {
+    btn.onclick = () => {
+      const remaining = (data.merges || []).filter(
+        m => !(m.media_kind === btn.dataset.rkind && m.name.toLowerCase() === btn.dataset.rname.toLowerCase())
+      );
+      saveMerges(data.artist, itemKind, remaining);
+    };
+  });
+  const applyBtn = document.getElementById("applySuggestBtn");
+  if (applyBtn) {
+    applyBtn.onclick = () => {
+      const combined = [...(data.merges || []), ...(data.suggestions || [])].map(s => ({
+        name: s.name,
+        media_kind: s.media_kind,
+      }));
+      saveMerges(data.artist, itemKind, combined);
+    };
+  }
+  const mBtn = pane.querySelector(".merge-btn");
+  if (mBtn) mBtn.onclick = () => openMergePicker(data);
   const rcBtn = pane.querySelector(".recurate-btn");
   if (rcBtn) rcBtn.onclick = () => triggerRecurate(rcBtn.dataset.artist, rcBtn.dataset.kind, false);
   const rstBtn = pane.querySelector(".reset-recurate-btn");
@@ -1410,6 +1676,52 @@ def _make_handler(config: Config, auth: AuthManager, jobs: JobManager):
                 except Exception as exc:
                     logger.exception("Web UI POST /api/settings/reset error")
                     self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
+                return
+
+            if path == "/api/merges":
+                try:
+                    target_name = str(body.get("target_name") or "").strip()
+                    target_kind = str(body.get("target_kind") or "music").strip().lower()
+                    raw_sources = body.get("sources")
+                    if not target_name or target_kind not in {"music", "movie", "tv"}:
+                        self._send_json(
+                            {"ok": False, "error": "target_name and valid target_kind are required"},
+                            status=HTTPStatus.BAD_REQUEST,
+                        )
+                        return
+                    if not isinstance(raw_sources, list):
+                        self._send_json(
+                            {"ok": False, "error": "sources must be a list"},
+                            status=HTTPStatus.BAD_REQUEST,
+                        )
+                        return
+                    pairs: list[tuple[str, str]] = []
+                    for s in raw_sources:
+                        if isinstance(s, dict):
+                            pairs.append(
+                                (str(s.get("media_kind") or "music"), str(s.get("name") or ""))
+                            )
+                    db = StateDB(config.state_db)
+                    try:
+                        saved_merges = db.set_merge_sources(target_kind, target_name, pairs)
+                    finally:
+                        db.close()
+
+                    effective = load_effective_config(config)
+                    pipeline = CurationPipeline(effective)
+                    try:
+                        sync_info = pipeline.sync_single_item_rich_data(
+                            target_name, media_kind=target_kind
+                        )
+                    finally:
+                        pipeline.close()
+                    self._send_json({"ok": True, "merges": saved_merges, **sync_info})
+                except Exception as exc:
+                    logger.exception("Web UI POST /api/merges error")
+                    self._send_json(
+                        {"ok": False, "error": str(exc)},
+                        status=HTTPStatus.INTERNAL_SERVER_ERROR,
+                    )
                 return
 
             if path == "/api/jobs/run":
